@@ -11,6 +11,7 @@ import { Spinner } from "../ui/Spinner";
 import { useFlipperStore } from "../../store/useFlipperStore";
 import { updateSettings } from "../../lib/settings";
 import { syncClockOnConnectIfEnabled } from "../../lib/clockSync";
+import { commandErrorMessage } from "../../lib/commandError";
 
 const IS_MACOS =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
@@ -113,7 +114,7 @@ export function BleDialog({ onClose }: BleDialogProps) {
     try {
       await startBleScan();
     } catch (e) {
-      setError(String(e));
+      setError(commandErrorMessage(e));
       setScanning(false);
     }
   };
@@ -199,17 +200,18 @@ export function BleDialog({ onClose }: BleDialogProps) {
 
   const handleConnect = async (device: BleDevice) => {
     // Connecting needs exclusive use of the BLE adapter — pause discovery.
-    await stop();
+    setError(null);
     setConnectingId(device.id);
     setConnecting(true);
     setStoreError(null);
+    await stop();
     try {
       const info = await connectBleDevice(device.id, device.name);
       let clockError: string | null = null;
       try {
         await syncClockOnConnectIfEnabled();
       } catch (e) {
-        clockError = `Clock sync failed: ${e instanceof Error ? e.message : String(e)}`;
+        clockError = `Clock sync failed: ${commandErrorMessage(e)}`;
       }
       setConnected(info, "ble");
       if (clockError) setStoreError(clockError);
@@ -218,7 +220,7 @@ export function BleDialog({ onClose }: BleDialogProps) {
       }).catch(() => {});
       onClose();
     } catch (e) {
-      const msg = String(e);
+      const msg = commandErrorMessage(e);
       setError(msg);
       setStoreError(msg);
       setConnecting(false);
