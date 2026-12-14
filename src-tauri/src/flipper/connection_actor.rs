@@ -4067,22 +4067,22 @@ mod tests {
                     while input.is_empty() && self.probe.block_empty_reads.load(Ordering::Acquire) {
                         input = available.wait(input).unwrap();
                     }
-                    self.probe.waiting_reads.fetch_sub(1, Ordering::SeqCst);
                 } else {
-                    // A condition variable may wake without a byte. Returning
-                    // Ok(0) here would tell the actor that the device disconnected.
-                    let (next, timeout) = available
+                    // Ignore spurious notifications while the queue is empty.
+                    let (next, _) = available
                         .wait_timeout_while(input, self.timeout, |bytes| bytes.is_empty())
                         .unwrap();
                     input = next;
-                    self.probe.waiting_reads.fetch_sub(1, Ordering::SeqCst);
-                    if timeout.timed_out() && input.is_empty() {
-                        *self.probe.expired_reads_since_write.lock().unwrap() += self.timeout;
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "interactive read timeout",
-                        ));
-                    }
+                }
+                self.probe.waiting_reads.fetch_sub(1, Ordering::SeqCst);
+                // Releasing an explicitly blocked poll with no input is also a
+                // timeout. Ok(0) would tell the actor the device disconnected.
+                if input.is_empty() {
+                    *self.probe.expired_reads_since_write.lock().unwrap() += self.timeout;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "interactive read timeout",
+                    ));
                 }
             }
             let take = buffer.len().min(input.len());
@@ -4634,6 +4634,9 @@ mod tests {
 
     impl Drop for EmptyReadBlock {
         fn drop(&mut self) {
+            // Change the predicate under the condition variable's lock to
+            // avoid losing the notification just before the reader waits.
+            let _guard = self.probe.input.0.lock().unwrap();
             self.probe.block_empty_reads.store(false, Ordering::Release);
             self.probe.input.1.notify_all();
         }
@@ -5066,7 +5069,6 @@ mod tests {
         assert_eq!(handle.state(), ConnectionState::ScreenStreaming);
 
         // Release the reader only after both submissions have completed.
-        probe.push(screen_frame(1));
         drop(read_block);
         wait_for_count(&probe.flushes, 2).await;
         let input_id = probe.decoded_writes().last().unwrap().command_id;
@@ -5174,7 +5176,6 @@ mod tests {
         );
 
         // Release the reader only after both submissions have completed.
-        probe.push(screen_frame(1));
         drop(read_block);
         wait_for_count(&probe.flushes, base_flushes + 1).await;
         let input_command = probe.decoded_writes().last().unwrap().clone();
