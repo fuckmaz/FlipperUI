@@ -23,7 +23,7 @@ export interface AppSettings {
     lastNotifiedVersion: string | null;
   };
   appearance: { appIcon: string; themeAccent: string };
-  screenStream: { screenshotDir: string | null; gifDir: string | null };
+  screenStream: { screenshotDir: string | null; gifDir: string | null; controlZoom: number };
   connection: {
     transport: "usb" | "ble";
     lastPort: string | null;
@@ -73,7 +73,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     lastNotifiedVersion: null,
   },
   appearance: { appIcon: "default", themeAccent: "#ff8300" },
-  screenStream: { screenshotDir: null, gifDir: null },
+  screenStream: { screenshotDir: null, gifDir: null, controlZoom: 100 },
   connection: {
     transport: "usb",
     lastPort: null,
@@ -93,6 +93,9 @@ type ValidationRule =
   | ((value: unknown) => boolean)
   | { readonly [key: string]: ValidationRule };
 
+export const CONTROL_ZOOM_LEVELS: readonly number[] = [75, 100, 125, 150, 175, 200];
+const isControlZoom = (value: unknown): value is number =>
+  typeof value === "number" && CONTROL_ZOOM_LEVELS.includes(value);
 const isBoolean = (value: unknown) => typeof value === "boolean";
 const isLanguage = (value: unknown) => value === "en";
 const isTransport = (value: unknown) => value === "usb" || value === "ble";
@@ -146,6 +149,7 @@ const SETTINGS_RULES: { readonly [K in keyof AppSettings]: ValidationRule } = {
   screenStream: {
     screenshotDir: isNullableString(4096),
     gifDir: isNullableString(4096),
+    controlZoom: isControlZoom,
   },
   connection: {
     transport: isTransport,
@@ -314,6 +318,9 @@ export function sanitizeSettings(value: unknown): AppSettings {
         4096,
         DEFAULT_SETTINGS.screenStream.gifDir,
       ),
+      controlZoom: isControlZoom(screenStream.controlZoom)
+        ? screenStream.controlZoom
+        : DEFAULT_SETTINGS.screenStream.controlZoom,
     },
     connection: {
       transport: isTransport(connection.transport)
@@ -400,7 +407,23 @@ function migrateToCurrent(
     throw new Error(`No migration exists for settings schema version ${version}.`);
   }
 
-  if (strict) validateObject(settings, SETTINGS_RULES, "settings", true);
+  if (strict) {
+    // Exports made before button zoom are otherwise complete v1 documents.
+    if (
+      isRecord(settings) &&
+      isRecord(settings.screenStream) &&
+      !hasOwn(settings.screenStream, "controlZoom")
+    ) {
+      settings = {
+        ...settings,
+        screenStream: {
+          ...settings.screenStream,
+          controlZoom: DEFAULT_SETTINGS.screenStream.controlZoom,
+        },
+      };
+    }
+    validateObject(settings, SETTINGS_RULES, "settings", true);
+  }
   return { version, settings };
 }
 

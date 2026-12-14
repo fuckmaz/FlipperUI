@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.7] — 2026-12-14
+
+### Added
+- Resize all six navigation buttons in Screen from 75% to 200% using the bottom-right − and + buttons. FlipperUI remembers the size across sessions and fullscreen. [#2](https://github.com/fuckmaz/FlipperUI/issues/2)
+
+### Fixed
+- Bluetooth discovery rechecks devices when macOS reports their service IDs after their names. The connection dialog now displays the underlying error and clears it on retry. [#7](https://github.com/fuckmaz/FlipperUI/issues/7)
+
 ## [0.4.6] — 2026-12-14
 
 ### Added
@@ -246,7 +254,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Basic file browser and device info.
 - Initial Tauri v2 scaffolding.
 
-[Unreleased]: https://github.com/fuckmaz/FlipperUI/compare/v0.4.6...HEAD
+[Unreleased]: https://github.com/fuckmaz/FlipperUI/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.7
 [0.4.6]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.6
 [0.4.5]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.5
 [0.4.0]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.0

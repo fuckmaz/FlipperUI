@@ -8,7 +8,8 @@ import { GIFEncoder, applyPalette } from "gifenc";
 import { screenStreamStart, screenStreamStop, screenUnlock, sendInputEvent } from "../../lib/tauri";
 import { commandErrorMessage } from "../../lib/commandError";
 import { base64ToUint8Array } from "../../lib/encoding";
-import { loadSettings, subscribeSettings, type AppSettings } from "../../lib/settings";
+import { DEFAULT_SETTINGS, loadSettings, subscribeSettings, updateSettings, type AppSettings } from "../../lib/settings";
+import { ControlZoom } from "./ControlZoom";
 import { Spinner } from "../ui/Spinner";
 import {
   createScreenInputController,
@@ -88,11 +89,11 @@ function DpadBtn({ icon, inputKey, input, ariaLabel, label }: { icon: React.Reac
       onContextMenu={(e) => e.preventDefault()}
       aria-label={ariaLabel}
       style={{ touchAction: "none" }}
-      className="flex flex-col items-center justify-center gap-0.5 w-9 h-9 rounded-md border border-border-subtle bg-surface hover:bg-elevated hover:border-flipper/40 active:bg-flipper/30 active:border-flipper text-secondary hover:text-primary transition-colors"
+      className="flex flex-col items-center justify-center gap-0.5 size-[2.25em] rounded-md border border-border-subtle bg-surface hover:bg-elevated hover:border-flipper/40 active:bg-flipper/30 active:border-flipper text-secondary hover:text-primary transition-colors"
       title={ariaLabel}
     >
       {icon}
-      {label && <span className="text-[9px] text-dim leading-none">{label}</span>}
+      {label && <span className="text-[max(8px,0.5625em)] text-secondary leading-none">{label}</span>}
     </button>
   );
 }
@@ -144,10 +145,32 @@ export function ScreenViewer() {
   // Read on demand inside save handlers so the latest persisted dirs are used
   // even if the user changes them while the viewer is open.
   const settingsRef = useRef<AppSettings | null>(null);
+  const [controlZoom, setControlZoom] = useState(DEFAULT_SETTINGS.screenStream.controlZoom);
+  const [zoomError, setZoomError] = useState(false);
+  const pendingZoom = useRef<Promise<AppSettings> | null>(null);
   useEffect(() => {
-    loadSettings().then((s) => { settingsRef.current = s; }).catch(() => {});
-    return subscribeSettings((s) => { settingsRef.current = s; });
+    const apply = (settings: AppSettings) => {
+      settingsRef.current = settings;
+      if (pendingZoom.current === null) {
+        setControlZoom(settings.screenStream.controlZoom);
+        setZoomError(false);
+      }
+    };
+    void loadSettings().then(apply).catch(() => {});
+    return subscribeSettings(apply);
   }, []);
+
+  const changeControlZoom = (value: number) => {
+    setControlZoom(value);
+    setZoomError(false);
+    const saving = updateSettings({ screenStream: { controlZoom: value } });
+    pendingZoom.current = saving;
+    void saving.catch(() => {
+      if (pendingZoom.current === saving) setZoomError(true);
+    }).finally(() => {
+      if (pendingZoom.current === saving) pendingZoom.current = null;
+    });
+  };
 
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -173,7 +196,10 @@ export function ScreenViewer() {
         (dpadRef.current?.offsetHeight ?? (connected ? FULLSCREEN_DPAD_ESTIMATE : 0)) +
         FULLSCREEN_PADDING_Y +
         WINDOW_CHROME_ESTIMATE;
-      const minHeight = Math.ceil(innerW / SCREEN_ASPECT) + reserved;
+      const minHeight = Math.min(
+        window.screen.availHeight - WINDOW_CHROME_ESTIMATE,
+        Math.ceil(innerW / SCREEN_ASPECT) + reserved,
+      );
       void win.setMinSize(new LogicalSize(400, minHeight)).catch(() => {});
       if (window.innerHeight < minHeight) {
         void win.setSize(new LogicalSize(innerW, minHeight)).catch(() => {});
@@ -188,7 +214,7 @@ export function ScreenViewer() {
       // exiting fullscreen.
       void win.setMinSize(null).catch(() => {});
     };
-  }, [isFullscreen, connected]);
+  }, [isFullscreen, connected, controlZoom]);
 
   useEffect(() => {
     if (!isFullscreen) {
@@ -576,12 +602,12 @@ export function ScreenViewer() {
       {/* Canvas */}
       <div
         ref={screenAreaRef}
-        className={`flex-1 min-h-0 bg-app flex items-center justify-center overflow-auto ${
+        className={`flex-1 min-h-0 bg-app flex overflow-auto ${
           isFullscreen ? "p-2" : "p-6"
         }`}
       >
         {error ? (
-          <div className="text-xs text-danger px-4 py-8">{error}</div>
+          <div className="m-auto text-xs text-danger px-4 py-8">{error}</div>
         ) : (
           <div
             style={
@@ -592,7 +618,7 @@ export function ScreenViewer() {
                   }
                 : { width, height }
             }
-            className={`relative rounded-md border-[5px] border-[#FF8300] overflow-hidden transition-shadow ${
+            className={`relative m-auto shrink-0 rounded-md border-[5px] border-[#FF8300] overflow-hidden transition-shadow ${
               isRecording
                 ? "shadow-[0_0_0_2px_rgba(239,68,68,0.55),0_0_28px_4px_rgba(239,68,68,0.25)]"
                 : ""
@@ -621,21 +647,30 @@ export function ScreenViewer() {
 
       {/* D-pad */}
       {connected && (
-        <div ref={dpadRef} className="flex items-center justify-center px-3 py-4 gap-5 border-t border-border-subtle bg-panel/30 shrink-0">
-          {/* Directional pad */}
-          <div className="grid grid-cols-3 grid-rows-3 gap-1">
-            <div />
-            <DpadBtn icon={<ArrowUp size={14} />} inputKey={KEY_UP} input={inputController} ariaLabel="Up" />
-            <div />
-            <DpadBtn icon={<ArrowLeft size={14} />} inputKey={KEY_LEFT} input={inputController} ariaLabel="Left" />
-            <DpadBtn icon={<Check size={14} />} inputKey={KEY_OK} input={inputController} ariaLabel="OK" />
-            <DpadBtn icon={<ArrowRight size={14} />} inputKey={KEY_RIGHT} input={inputController} ariaLabel="Right" />
-            <div />
-            <DpadBtn icon={<ArrowDown size={14} />} inputKey={KEY_DOWN} input={inputController} ariaLabel="Down" />
-            <div />
+        <div ref={dpadRef} className="relative flex items-center justify-center px-3 py-4 border-t border-border-subtle bg-panel/30 shrink-0">
+          {/* Use em units so the icons, hit targets and spacing scale together. */}
+          <div className="flex items-center gap-[1.25em]" style={{ fontSize: 16 * controlZoom / 100 }}>
+            {/* Directional pad */}
+            <div className="grid grid-cols-3 grid-rows-3 gap-[0.25em]">
+              <div />
+              <DpadBtn icon={<ArrowUp size="0.875em" />} inputKey={KEY_UP} input={inputController} ariaLabel="Up" />
+              <div />
+              <DpadBtn icon={<ArrowLeft size="0.875em" />} inputKey={KEY_LEFT} input={inputController} ariaLabel="Left" />
+              <DpadBtn icon={<Check size="0.875em" />} inputKey={KEY_OK} input={inputController} ariaLabel="OK" />
+              <DpadBtn icon={<ArrowRight size="0.875em" />} inputKey={KEY_RIGHT} input={inputController} ariaLabel="Right" />
+              <div />
+              <DpadBtn icon={<ArrowDown size="0.875em" />} inputKey={KEY_DOWN} input={inputController} ariaLabel="Down" />
+              <div />
+            </div>
+            {/* Back */}
+            <DpadBtn icon={<Undo2 size="0.875em" />} inputKey={KEY_BACK} input={inputController} ariaLabel="Back" label="Back" />
           </div>
-          {/* Back */}
-          <DpadBtn icon={<Undo2 size={14} />} inputKey={KEY_BACK} input={inputController} ariaLabel="Back" label="Back" />
+          <ControlZoom value={controlZoom} onChange={changeControlZoom} />
+          {zoomError && (
+            <span role="alert" className="absolute left-3 bottom-2 text-[11px] text-danger">
+              Couldn’t save button size.
+            </span>
+          )}
         </div>
       )}
     </div>

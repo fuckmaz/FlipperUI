@@ -201,3 +201,31 @@ test("concurrent writes are serialized and build on the preceding result", async
   assert.equal(storage.maxActiveMutations, 1);
   assert.deepEqual(storage.data.get(SETTINGS_STORE_KEY).settings, second);
 });
+
+test("pre-zoom exports keep their screen paths and use the original button size", () => {
+  const old = createSettingsDocument(createDefaultSettings());
+  old.settings.screenStream = { screenshotDir: "/shots", gifDir: "/gifs" };
+  const expected = { ...old.settings.screenStream, controlZoom: 100 };
+
+  assert.deepEqual(parseImportedSettings(JSON.stringify(old)).settings.screenStream, expected);
+  assert.deepEqual(decodeStoredSettings(old).document.settings.screenStream, expected);
+  delete old.settings.screenStream.gifDir;
+  assert.throws(() => parseImportedSettings(JSON.stringify(old)), /gifDir is required/);
+});
+
+test("button zoom survives restart, rejects out-of-range values and resets", async () => {
+  const store = new MemoryStorage();
+  const repo = new SettingsRepository(store);
+  for (const controlZoom of [75, 100, 125, 150, 175, 200]) {
+    await repo.update({ screenStream: { controlZoom } });
+    assert.equal((await new SettingsRepository(store).load()).screenStream.controlZoom, controlZoom);
+  }
+  for (const controlZoom of [0, 74, 101, 201, 125.5, "150", null]) {
+    await assert.rejects(repo.update({ screenStream: { controlZoom } }), /controlZoom/);
+    const invalid = createSettingsDocument(createDefaultSettings());
+    invalid.settings.screenStream.controlZoom = controlZoom;
+    assert.throws(() => parseImportedSettings(JSON.stringify(invalid)), /controlZoom/);
+    assert.equal(decodeStoredSettings(invalid).document.settings.screenStream.controlZoom, 100);
+  }
+  assert.equal((await repo.reset()).screenStream.controlZoom, 100);
+});
