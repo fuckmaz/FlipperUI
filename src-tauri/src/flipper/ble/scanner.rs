@@ -185,6 +185,20 @@ pub fn list_ble_devices_blocking() -> Result<Vec<BleDevice>> {
     BLE_RT.block_on(list_ble_devices())
 }
 
+fn scan_candidate(event: CentralEvent) -> Option<PeripheralId> {
+    match event {
+        CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => Some(id),
+        // CoreBluetooth can populate services *after* DeviceDiscovered.
+        // Re-read the updated properties even if the name never changes.
+        CentralEvent::ServicesAdvertisement { id, services }
+            if match_flipper("", &services).any() =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
 /// Inspect a single peripheral and emit a `ble-scan-device` event if it looks
 /// like a Flipper. Returns silently for non-matches and error cases — the live
 /// scan loop should never bail on a single peripheral hiccup.
@@ -209,8 +223,8 @@ async fn maybe_emit_peripheral(
 /// peripherals are discovered or updated, and stops only when `cancel` flips to
 /// false. Emits `ble-scan-stopped` when the loop exits.
 ///
-/// Both `DeviceDiscovered` and `DeviceUpdated` events are forwarded so RSSI
-/// values refresh while the dialog is open — the frontend dedupes by `id`.
+/// Recheck discovery, name changes and late service advertisements.
+/// The frontend deduplicates entries by peripheral ID.
 pub async fn live_scan(app: AppHandle, cancel: Arc<AtomicBool>) -> Result<()> {
     // Always clear the running flag and notify the UI the scan has ended,
     // regardless of which exit path is taken below.
@@ -250,10 +264,6 @@ pub async fn live_scan(app: AppHandle, cancel: Arc<AtomicBool>) -> Result<()> {
         // checked between every wakeup.
         while cancel.load(Ordering::Relaxed) {
             match tokio::time::timeout(Duration::from_millis(250), events.next()).await {
-                Ok(Some(CentralEvent::DeviceDiscovered(id)))
-                | Ok(Some(CentralEvent::DeviceUpdated(id))) => {
-                    maybe_emit_peripheral(&adapter, &id, &app).await;
-                }
                 Ok(Some(CentralEvent::StateUpdate(state))) => {
                     tracing::info!("BLE adapter state changed: {state:?}");
                     match state {
@@ -265,7 +275,11 @@ pub async fn live_scan(app: AppHandle, cancel: Arc<AtomicBool>) -> Result<()> {
                         CentralState::Unknown => {}
                     }
                 }
-                Ok(Some(_)) => {} // ignore connect/disconnect/services events
+                Ok(Some(event)) => {
+                    if let Some(id) = scan_candidate(event) {
+                        maybe_emit_peripheral(&adapter, &id, &app).await;
+                    }
+                }
                 Ok(None) => break,
                 Err(_) => continue, // timeout — recheck cancel
             }
@@ -301,6 +315,35 @@ mod tests {
             rssi: Some(-60),
             ..Default::default()
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn late_service_advertisement_rechecks_a_bare_momentum_name() {
+        use super::{scan_candidate, CentralEvent, PeripheralId};
+
+        let id = PeripheralId::from(uuid::Uuid::nil());
+        let mut properties = props(Some("Ulefo"), vec![]);
+        let first = scan_candidate(CentralEvent::DeviceDiscovered(id.clone())).unwrap();
+        assert!(flipper_device(first.to_string(), &properties).is_none());
+
+        // CoreBluetooth can deliver the service UUID after initial discovery,
+        // with no further name update to trigger DeviceUpdated.
+        properties.services = vec![uuid_from_u16(0x3082)];
+        let retry = scan_candidate(CentralEvent::ServicesAdvertisement {
+            id: id.clone(),
+            services: properties.services.clone(),
+        })
+        .expect("service advertisement should trigger another lookup");
+        assert_eq!(retry, id);
+        let device = flipper_device(retry.to_string(), &properties).unwrap();
+        assert_eq!(device.name, "Ulefo");
+        assert!(!device.paired);
+        assert!(scan_candidate(CentralEvent::ServicesAdvertisement {
+            id,
+            services: vec![uuid_from_u16(0x180f)],
+        })
+        .is_none());
     }
 
     #[test]
