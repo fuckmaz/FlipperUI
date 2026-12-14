@@ -4,6 +4,7 @@ pub mod error;
 pub mod flipper;
 pub mod operation;
 pub mod state;
+mod sync;
 
 // Include prost-generated protobuf bindings.
 // pb.rs references all other packages, so they must all be declared here.
@@ -427,6 +428,7 @@ pub fn run() {
             commands::device::stop_ble_scan,
             commands::device::connect_ble_device,
             commands::device::connection_kind,
+            commands::storage::write_library_cache,
             commands::storage::storage_list,
             commands::storage::storage_stat,
             commands::storage::storage_read,
@@ -443,6 +445,12 @@ pub fn run() {
             commands::storage::storage_timestamp,
             commands::storage::storage_tar_extract,
             commands::storage::cancel_transfer,
+            commands::recovery::backup_begin,
+            commands::recovery::backup_create,
+            commands::recovery::backup_restore_preview_begin,
+            commands::recovery::backup_restore_preview,
+            commands::recovery::cancel_backup,
+            commands::recovery::cancel_restore_preview,
             commands::device::power_info,
             commands::device::device_info_all,
             commands::device::ping,
@@ -457,6 +465,7 @@ pub fn run() {
             commands::cli::cli_interrupt,
             commands::cli::cli_stop,
             commands::gui::screen_stream_start,
+            commands::gui::screen_unlock,
             commands::gui::screen_stream_stop,
             commands::gui::send_input_event,
             commands::diag::diag_enable,
@@ -503,6 +512,7 @@ pub fn run() {
             commands::gpio::gpio_pulse_pin,
             commands::gpio::gpio_get_otg,
             commands::gpio::gpio_set_otg,
+            commands::gpio::gpio_reset_outputs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

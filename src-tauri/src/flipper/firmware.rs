@@ -741,6 +741,8 @@ pub struct UpdateBundle {
     pub top_dir: String,
     /// The manifest's relative path within the bundle (always `update.fuf`).
     pub manifest_rel: String,
+    /// Exact post-install version declared by the validated `Info` field.
+    pub firmware_version: String,
     pub files: Vec<BundleFile>,
 }
 
@@ -943,16 +945,15 @@ fn register_archive_namespace(
     Ok(())
 }
 
-fn validate_update_manifest(bundle: &UpdateBundle) -> Result<()> {
-    if bundle.manifest_rel != MANIFEST_NAME {
+fn validate_update_manifest(manifest_rel: &str, files: &[BundleFile]) -> Result<String> {
+    if manifest_rel != MANIFEST_NAME {
         return Err(archive_error(
             "update.fuf must be at the bundle's top level",
         ));
     }
-    let manifest = bundle
-        .files
+    let manifest = files
         .iter()
-        .find(|file| file.rel_path == bundle.manifest_rel)
+        .find(|file| file.rel_path == manifest_rel)
         .ok_or_else(|| archive_error("manifest entry is missing"))?;
     if manifest.data.len() as u64 > MAX_UPDATE_MANIFEST_BYTES {
         return Err(archive_error("update.fuf is too large"));
@@ -1008,6 +1009,16 @@ fn validate_update_manifest(bundle: &UpdateBundle) -> Result<()> {
         )));
     }
 
+    let firmware_version = fields
+        .get("info")
+        .ok_or_else(|| archive_error("update.fuf is missing Info"))?
+        .trim();
+    if firmware_version.is_empty() || firmware_version.len() > 128 {
+        return Err(archive_error(
+            "update.fuf Info must be a non-empty version of at most 128 bytes",
+        ));
+    }
+
     let target = fields
         .get("target")
         .ok_or_else(|| archive_error("update.fuf is missing Target"))?;
@@ -1025,8 +1036,7 @@ fn validate_update_manifest(bundle: &UpdateBundle) -> Result<()> {
         }
     }
 
-    let available_files: HashSet<String> = bundle
-        .files
+    let available_files: HashSet<String> = files
         .iter()
         .map(|file| file.rel_path.to_lowercase())
         .collect();
@@ -1049,7 +1059,7 @@ fn validate_update_manifest(bundle: &UpdateBundle) -> Result<()> {
             )));
         }
     }
-    Ok(())
+    Ok(firmware_version.to_string())
 }
 
 /// Unpack an `f7` update bundle into its constituent files.
@@ -1190,13 +1200,13 @@ fn unpack_update_archive_with_limits(bytes: &[u8], limits: ArchiveLimits) -> Res
         FlipperError::Internal(format!("update bundle is missing {MANIFEST_NAME}"))
     })?;
 
-    let bundle = UpdateBundle {
+    let firmware_version = validate_update_manifest(&manifest_rel, &files)?;
+    Ok(UpdateBundle {
         top_dir: top_dir.ok_or_else(|| archive_error("bundle has no top-level directory"))?,
         manifest_rel,
+        firmware_version,
         files,
-    };
-    validate_update_manifest(&bundle)?;
-    Ok(bundle)
+    })
 }
 
 #[cfg(test)]
@@ -1209,7 +1219,7 @@ mod tests {
 
     use super::*;
 
-    const VALID_MANIFEST: &[u8] = b"Filetype: Flipper firmware upgrade configuration\nVersion: 2\nTarget: 7\nLoader: updater.bin\nFirmware: firmware.dfu\n";
+    const VALID_MANIFEST: &[u8] = b"Filetype: Flipper firmware upgrade configuration\nVersion: 2\nInfo: 9.9.9\nTarget: 7\nLoader: updater.bin\nFirmware: firmware.dfu\n";
 
     fn append_raw_entry(
         builder: &mut tar::Builder<&mut Vec<u8>>,
@@ -1563,8 +1573,12 @@ mod tests {
         let bundle = unpack_update_archive(&gz).unwrap();
         assert_eq!(bundle.top_dir, "f7-update-9.9.9");
         assert_eq!(bundle.manifest_rel, "update.fuf");
+        assert_eq!(bundle.firmware_version, "9.9.9");
         assert_eq!(bundle.files.len(), 3);
-        assert_eq!(bundle.total_bytes(), 123);
+        assert_eq!(
+            bundle.total_bytes(),
+            (VALID_MANIFEST.len() + b"updater".len() + b"dfu".len()) as u64
+        );
 
         // The same archive uncompressed (plain .tar) must unpack identically.
         let plain = unpack_update_archive(&tar_buf).unwrap();

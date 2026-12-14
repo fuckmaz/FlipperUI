@@ -7,13 +7,11 @@
 //! be a separate, heavier pass. Filename + parent-dir + size is enough to
 //! drive the library table today.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{FlipperError, Result};
+use crate::error::Result;
 use crate::flipper::client::FlipperClient;
 use crate::flipper::library_walk;
 use crate::flipper::storage;
@@ -37,6 +35,8 @@ pub struct AppEntry {
     pub root: String,
     #[serde(default)]
     pub mtime: Option<u32>,
+    #[serde(default)]
+    pub md5: Option<String>,
 }
 
 /// Scan a set of roots for `.fap` files and return a deduped list.
@@ -44,74 +44,46 @@ pub struct AppEntry {
 /// Dedupe key is the full path — if the same file appears via two
 /// overlapping roots (e.g. the user added `/ext/apps/Tools` as an extra
 /// dir when `/ext/apps` is already scanned), we keep the first discovery.
-pub fn scan_library(
+pub fn scan_index_batch(
     client: &mut FlipperClient,
-    roots: &[String],
-    excluded: &[String],
+    files: &[library_walk::IndexedFile],
     cached: &HashMap<String, AppEntry>,
-    cancelled: &Arc<AtomicBool>,
-    on_progress: library_walk::ScanProgress,
 ) -> Result<Vec<AppEntry>> {
-    // Phase 1: walk every root, collecting (path, size, root). We collect
-    // first so `total` in progress events is meaningful.
-    let mut found: Vec<(String, u32, String)> = Vec::new();
-    let mut seen = HashSet::new();
-    for root in roots {
-        let root = root.trim_end_matches('/').to_string();
-        if root.is_empty() {
-            continue;
-        }
-        let mut local: Vec<(String, u32)> = Vec::new();
-        walk_dir(client, &root, excluded, &mut local)?;
-        for (path, size) in local {
-            if seen.insert(path.clone()) {
-                found.push((path, size, root.clone()));
-            }
-        }
-    }
-
-    let total = found.len() as u32;
-    let mut entries = Vec::with_capacity(found.len());
-
-    for (idx, (path, size, root)) in found.into_iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(FlipperError::TransferCancelled);
-        }
-        on_progress(idx as u32, total, &path);
-
-        // Cheap cache hit: mtime + size unchanged means we reuse the cached
-        // entry. We still storage_timestamp the file since the device's
-        // size can match while mtime bumps (tooling-written .fap).
-        let current_mtime = storage::storage_timestamp(client, &path).ok();
-        if let Some(cached_entry) = cached.get(&path) {
-            let size_matches = cached_entry.size == size;
-            let mtime_matches = matches!(current_mtime, Some(t) if cached_entry.mtime == Some(t));
-            if size_matches && mtime_matches {
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        let current_mtime = storage::storage_timestamp(client, &file.path).ok();
+        if let Some(cached_entry) = cached.get(&file.path) {
+            if library_walk::cache_is_fresh(
+                cached_entry.mtime,
+                cached_entry.size,
+                cached_entry.md5.as_deref(),
+                current_mtime,
+                file,
+                library_walk::CacheIntegrity::TimestampSizeAndMd5,
+            ) {
                 let mut hit = cached_entry.clone();
                 hit.mtime = current_mtime;
-                hit.size = size;
-                hit.root = root;
+                hit.size = file.size;
+                hit.md5 = file.md5.clone();
+                hit.root = file.root.clone();
                 entries.push(hit);
                 continue;
             }
         }
-
-        let name = library_walk::file_basename(&path)
+        let name = library_walk::file_basename(&file.path)
             .strip_suffix_ignore_case(".fap")
-            .unwrap_or_else(|| library_walk::file_basename(&path).to_string());
-        let category = parent_dir_name(&path, &root);
-
+            .unwrap_or_else(|| library_walk::file_basename(&file.path).to_string());
+        let category = parent_dir_name(&file.path, &file.root);
         entries.push(AppEntry {
-            path: path.clone(),
+            path: file.path.clone(),
             name,
             category,
-            size,
-            root,
+            size: file.size,
+            root: file.root.clone(),
             mtime: current_mtime,
+            md5: file.md5.clone(),
         });
     }
-
-    on_progress(total, total, "");
     Ok(entries)
 }
 
@@ -167,6 +139,7 @@ pub fn parse_paths(
             size: stat.size,
             root,
             mtime,
+            md5: (!stat.md5sum.trim().is_empty()).then_some(stat.md5sum),
         });
     }
 
@@ -179,37 +152,6 @@ fn pick_root(path: &str, roots: &[String]) -> Option<String> {
         .filter(|r| path == r.as_str() || path.starts_with(&format!("{r}/")))
         .max_by_key(|r| r.len())
         .cloned()
-}
-
-fn walk_dir(
-    client: &mut FlipperClient,
-    dir: &str,
-    excluded: &[String],
-    out: &mut Vec<(String, u32)>,
-) -> Result<()> {
-    if library_walk::is_excluded(dir, excluded) {
-        return Ok(());
-    }
-    // A missing root (user added a nonexistent extra dir) should be
-    // silently skipped rather than aborting the whole scan.
-    let files = match storage::storage_list(client, dir) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(?e, %dir, "skipping unreadable apps dir");
-            return Ok(());
-        }
-    };
-    for f in files {
-        let child = library_walk::join_path(dir, &f.name)?;
-        if f.r#type == 1 {
-            walk_dir(client, &child, excluded, out)?;
-        } else if library_walk::has_extension_ci(&f.name, ".fap")
-            && !library_walk::is_excluded(&child, excluded)
-        {
-            out.push((child, f.size));
-        }
-    }
-    Ok(())
 }
 
 /// The immediate parent directory name, unless the parent *is* the root.

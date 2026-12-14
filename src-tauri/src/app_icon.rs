@@ -15,6 +15,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_store::StoreExt;
 
 use crate::error::FlipperError;
+use crate::sync::recover_lock;
 
 /// Filename of the persisted-settings store. Mirrors `STORE_FILE` in
 /// `src/lib/settings.ts`. The Rust side reads the saved variant during the
@@ -183,10 +184,7 @@ fn png_for(id: &str) -> &'static [u8] {
 /// Return the PNG bytes for the currently active variant. Used by
 /// `tray_icon_for` so re-installs of the tray pick up the right icon.
 pub fn current_variant_png() -> &'static [u8] {
-    let id = CURRENT_VARIANT
-        .lock()
-        .map(|g| *g)
-        .unwrap_or(VARIANT_DEFAULT);
+    let id = *recover_lock(&CURRENT_VARIANT, "current-app-icon-variant");
     png_for(id)
 }
 
@@ -219,9 +217,7 @@ pub fn apply_app_icon(app: &AppHandle, id: &str) -> Result<&'static str, Flipper
             tracing::warn!("unknown app-icon variant '{id}', falling back to default");
             VARIANT_DEFAULT
         });
-    if let Ok(mut guard) = CURRENT_VARIANT.lock() {
-        *guard = canonical;
-    }
+    *recover_lock(&CURRENT_VARIANT, "current-app-icon-variant") = canonical;
 
     let png = png_for(canonical);
     let image = Image::from_bytes(png)
@@ -353,7 +349,7 @@ fn apply_taskbar_icon(app: &AppHandle, png: &[u8]) -> Result<(), FlipperError> {
 
     // Windows DIBs expect BGRA pixel order.
     let mut bgra = rgba.to_vec();
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 
@@ -372,10 +368,7 @@ fn apply_taskbar_icon(app: &AppHandle, png: &[u8]) -> Result<(), FlipperError> {
             }
 
             let retired = {
-                let mut registry = OWNED_TASKBAR_ICONS.lock().unwrap_or_else(|poisoned| {
-                    tracing::warn!("taskbar-icon registry mutex was poisoned; recovering");
-                    poisoned.into_inner()
-                });
+                let mut registry = recover_lock(&OWNED_TASKBAR_ICONS, "taskbar-icon-registry");
                 registry.replace(window.label(), hwnd.0 as usize, hicon.0 as usize)
             };
             destroy_owned_taskbar_icons(retired);
@@ -462,10 +455,7 @@ fn destroy_owned_taskbar_icons(handles: Vec<usize>) {
 #[cfg(target_os = "windows")]
 pub fn release_taskbar_icon_for_window(label: &str) {
     let retired = {
-        let mut registry = OWNED_TASKBAR_ICONS.lock().unwrap_or_else(|poisoned| {
-            tracing::warn!("taskbar-icon registry mutex was poisoned; recovering");
-            poisoned.into_inner()
-        });
+        let mut registry = recover_lock(&OWNED_TASKBAR_ICONS, "taskbar-icon-registry");
         registry.remove_label(label).into_iter().collect()
     };
     destroy_owned_taskbar_icons(retired);
@@ -479,10 +469,7 @@ pub fn release_taskbar_icon_for_window(_label: &str) {}
 #[cfg(target_os = "windows")]
 pub fn release_all_taskbar_icons() {
     let retired = {
-        let mut registry = OWNED_TASKBAR_ICONS.lock().unwrap_or_else(|poisoned| {
-            tracing::warn!("taskbar-icon registry mutex was poisoned; recovering");
-            poisoned.into_inner()
-        });
+        let mut registry = recover_lock(&OWNED_TASKBAR_ICONS, "taskbar-icon-registry");
         registry.drain()
     };
     destroy_owned_taskbar_icons(retired);

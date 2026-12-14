@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.6] — 2026-12-14
+
+### Added
+- Unlock from the live Screen toolbar, long presses on every virtual key and notifications for future stable releases.
+
+### Changed
+- Redesigned the GPIO panel and added an activity log.
+- Consolidated library caches and added file transfer integrity checks.
+
+### Fixed
+- Terminal Ctrl+C over USB, macOS Bluetooth discovery and blank Linux AppImage windows.
+- Direct navigation from Screen and Terminal to File Explorer now waits for the connection to be ready.
+
+## [0.4.5] — 2026-07-14
+
 ### Added
 - GPIO view (new side-rail entry below the libraries). Shows a vertical illustration of the full 18-pin Flipper Zero header — click any pin to open a detail card on the right. The 8 RPC-controllable pins (PC0, PC1, PC3, PB2, PB3, PA4, PA6, PA7) expose Mode (INPUT/OUTPUT), Pull (none/up/down), live Read with a sparkline of the last 50 samples, Watch-mode polling, and a Write toggle with a quick "Pulse" action. Pin 1 has a +5V OTG switch with a 0.5 A warning. Non-controllable pins (power, ground, SWD debug, I2C bus, 1-Wire) render as info-only cards. Top bar has an OTG mirror chip, a Refresh action, a "Reset all to INPUT (no pull)" safety action, and a poll-interval slider that's floored to 500 ms over BLE. New Rust module + 8 Tauri commands (`gpio_snapshot`, `gpio_set_mode`, `gpio_get_mode`, `gpio_set_pull`, `gpio_read_pin`, `gpio_write_pin`, `gpio_get_otg`, `gpio_set_otg`) wrapping the firmware's existing GPIO RPC messages. The view title carries a small orange "BETA" tag while the feature is stabilizing.
 - Right-click context menus on every library view (Sub-GHz, Infrared, NFC, RFID, BadUSB, Apps). Items are tailored per library: SubGhz gets Star/Unstar + Open in Maps (when GPS coords exist) + Rename + Duplicate + Delete; NFC/RFID get Download + Rename + Duplicate + Delete; BadUSB gets Edit + Download + Rename + Duplicate + Delete; Apps gets Launch + Download + Rename + Delete; Infrared gets Rename + Duplicate + Delete. Inline hover-action buttons still work on every row. New shared `ui/ContextMenu.tsx` component; FileBrowser was refactored onto it too so all popups in the app share one implementation.
@@ -231,7 +246,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Basic file browser and device info.
 - Initial Tauri v2 scaffolding.
 
-[Unreleased]: https://github.com/fuckmaz/FlipperUI/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/fuckmaz/FlipperUI/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.6
+[0.4.5]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.5
 [0.4.0]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.0
 [0.3.5]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.3.5
 [0.3.4]: https://github.com/fuckmaz/FlipperUI/commit/93b85cc

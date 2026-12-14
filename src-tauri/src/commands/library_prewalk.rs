@@ -5,13 +5,12 @@
 //! exclusion list, then the real scan starts. See
 //! [`crate::flipper::library_prewalk`] for the walker itself.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{ipc::Channel, State};
 
-use crate::commands::client::with_connection;
+use crate::commands::library_scan::build_directory_index;
 use crate::commands::path::DevicePath;
 use crate::error::Result;
 use crate::flipper::library_prewalk::{self, DirStat};
@@ -59,26 +58,23 @@ pub async fn library_prewalk(
         visited: 0,
         current_path: initial_path,
     });
-    let roots = roots
-        .into_iter()
-        .map(DevicePath::into_string)
-        .collect::<Vec<_>>();
-    let excluded_dirs = excluded_dirs
-        .into_iter()
-        .map(DevicePath::into_string)
-        .collect::<Vec<_>>();
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let _operation = operation;
-        prewalk_blocking(
-            client,
-            cancelled,
-            operation_id,
-            on_progress,
-            roots,
-            excluded_dirs,
-        )
-    })
-    .await
+    let _operation = operation;
+    let index = build_directory_index(
+        Arc::clone(&state.connection_owner),
+        roots,
+        excluded_dirs,
+        true,
+        cancelled,
+        move |visited, current_path| {
+            let _ = on_progress.send(PrewalkProgressEvent {
+                operation_id,
+                visited,
+                current_path: current_path.to_string(),
+            });
+        },
+    )
+    .await?;
+    Ok(library_prewalk::flagged(library_prewalk::from_index(index)))
 }
 
 #[tauri::command]
@@ -88,34 +84,4 @@ pub fn cancel_library_prewalk(operation_id: u64, state: State<AppState>) -> Resu
             .operations
             .cancel(OperationName::LibraryPrewalk, operation_id),
     )
-}
-
-fn prewalk_blocking(
-    client: &mut crate::flipper::client::FlipperClient,
-    cancelled: Arc<AtomicBool>,
-    operation_id: u64,
-    on_progress: Channel<PrewalkProgressEvent>,
-    roots: Vec<String>,
-    excluded_dirs: Vec<String>,
-) -> Result<Vec<DirStat>> {
-    for root in &roots {
-        crate::commands::path::validate_path(root)?;
-    }
-    let mut on_progress = |visited: u32, _total: u32, current: &str| {
-        let _ = on_progress.send(PrewalkProgressEvent {
-            operation_id,
-            visited,
-            current_path: current.to_string(),
-        });
-    };
-
-    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    let stats = library_prewalk::prewalk(
-        client,
-        &root_refs,
-        &excluded_dirs,
-        &cancelled,
-        &mut on_progress,
-    )?;
-    Ok(library_prewalk::flagged(stats))
 }

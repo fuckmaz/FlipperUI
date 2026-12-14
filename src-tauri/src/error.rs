@@ -31,6 +31,13 @@ pub enum FlipperError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Local file I/O error while {action}: {source}")]
+    LocalIo {
+        action: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("Protobuf decode error: {0}")]
     Decode(#[from] prost::DecodeError),
 
@@ -68,6 +75,13 @@ pub enum FlipperError {
 
     #[error("Transfer cancelled")]
     TransferCancelled,
+
+    #[error("{algorithm} integrity mismatch (expected {expected}, got {actual})")]
+    IntegrityMismatch {
+        algorithm: &'static str,
+        expected: String,
+        actual: String,
+    },
 
     #[error("Connection is busy; try the operation again")]
     ConnectionBusy,
@@ -126,6 +140,10 @@ impl FlipperError {
                     None,
                 )
             }
+            Self::LocalIo { source, .. } => {
+                details.insert("kind".into(), format!("{:?}", source.kind()));
+                ("local_io_error", true, "local_storage", None)
+            }
             Self::Decode(_) | Self::Encode(_) => ("protocol_error", false, "protocol", None),
             Self::NotConnected => ("not_connected", true, "connection", None),
             Self::Rpc { status, command_id } => {
@@ -146,6 +164,10 @@ impl FlipperError {
                 ("invalid_handshake", false, "handshake", None)
             }
             Self::TransferCancelled => ("cancelled", false, "transfer", None),
+            Self::IntegrityMismatch { algorithm, .. } => {
+                details.insert("algorithm".into(), (*algorithm).into());
+                ("integrity_mismatch", true, "storage", None)
+            }
             Self::ConnectionBusy => ("busy", true, "connection", None),
             Self::ConnectionLocked { current } => {
                 details.insert("currentMode".into(), current.clone());
@@ -215,7 +237,7 @@ pub(crate) fn is_fatal_transport_error(error: &FlipperError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::FlipperError;
+    use super::{is_fatal_transport_error, FlipperError};
 
     #[test]
     fn ipc_error_serializes_as_stable_object_not_display_string() {
@@ -268,5 +290,27 @@ mod tests {
         assert_eq!(value["operation"], "storage");
         assert_eq!(value["path"], "/ext/example.txt");
         assert!(value.get("details").is_none());
+    }
+
+    #[test]
+    fn local_io_and_integrity_errors_are_stable_and_do_not_kill_transport() {
+        let local = FlipperError::LocalIo {
+            action: "writing a download",
+            source: std::io::Error::other("disk full"),
+        };
+        assert!(!is_fatal_transport_error(&local));
+        let value = serde_json::to_value(&local).unwrap();
+        assert_eq!(value["code"], "local_io_error");
+        assert_eq!(value["operation"], "local_storage");
+
+        let integrity = FlipperError::IntegrityMismatch {
+            algorithm: "md5",
+            expected: "expected".into(),
+            actual: "actual".into(),
+        };
+        assert!(!is_fatal_transport_error(&integrity));
+        let value = serde_json::to_value(&integrity).unwrap();
+        assert_eq!(value["code"], "integrity_mismatch");
+        assert_eq!(value["details"]["algorithm"], "md5");
     }
 }

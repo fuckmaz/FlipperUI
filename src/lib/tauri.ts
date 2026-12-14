@@ -16,14 +16,22 @@ import type {
   GpioPull,
   GpioSnapshot,
 } from "../types/gpio";
-import { getCliCleanupPromise } from "../components/CliPanel/CliPanel";
 
-// Helper to await any in-progress CLI cleanup before making RPC calls
-async function awaitCliCleanup(): Promise<void> {
-  const promise = getCliCleanupPromise();
-  if (promise) {
-    await promise;
-  }
+// Publish each transition synchronously during React teardown. The next pane
+// must wait even while the previous pane is still releasing held buttons.
+let modeTransition: Promise<void> = Promise.resolve();
+
+function changeMode(
+  command: "screen_stream_start" | "screen_stream_stop" | "cli_start" | "cli_stop",
+  pendingInputs?: Promise<void>,
+): Promise<void> {
+  const operation = modeTransition.then(async () => {
+    if (pendingInputs) await pendingInputs;
+    await invoke<void>(command);
+  });
+  // Report errors to the caller without poisoning subsequent connections.
+  modeTransition = operation.catch(() => {});
+  return operation;
 }
 
 // ── Device commands ────────────────────────────────────────────────────────
@@ -108,6 +116,59 @@ export interface TransferProgress {
   percent: number;
 }
 
+export type RecoveryStage =
+  | "scan"
+  | "backup"
+  | "verify"
+  | "preview"
+  | "done";
+
+export interface RecoveryProgress {
+  operationId: number;
+  stage: RecoveryStage;
+  completed: number;
+  total: number;
+  percent: number;
+}
+
+export interface BackupSummary {
+  schemaVersion: number;
+  backupId: string;
+  destinationPath: string;
+  roots: string[];
+  entryCount: number;
+  fileCount: number;
+  directoryCount: number;
+  totalBytes: number;
+}
+
+export type RestoreActionKind =
+  | "create_directory"
+  | "keep_directory"
+  | "create_file"
+  | "skip_identical"
+  | "overwrite_file"
+  | "type_conflict";
+
+export interface RestoreAction {
+  devicePath: string;
+  entryKind: "directory" | "file";
+  action: RestoreActionKind;
+  conflict: boolean;
+  reason: string;
+}
+
+export interface RestorePreview {
+  schemaVersion: number;
+  backupId: string;
+  dryRun: true;
+  actions: RestoreAction[];
+  createCount: number;
+  overwriteCount: number;
+  skipCount: number;
+  conflictCount: number;
+}
+
 export interface ScanProgressPayload {
   operationId: number;
   scanned: number;
@@ -136,12 +197,12 @@ function clearTransferOperation(operationId: number | null): void {
 }
 
 export const storageList = async (path: string): Promise<FileEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<FileEntry[]>("storage_list", { path });
 };
 
 export const storageStat = async (path: string): Promise<FileEntry> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<FileEntry>("storage_stat", { path });
 };
 
@@ -153,7 +214,7 @@ export const storageRead = async (
   path: string,
   onProgress?: (progress: TransferProgress) => void,
 ): Promise<string> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = transferChannel(onProgress);
   try {
     return await invoke<string>("storage_read", {
@@ -174,7 +235,7 @@ export const storageWrite = async (
   data: string,
   onProgress?: (progress: TransferProgress) => void,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = transferChannel(onProgress);
   try {
     return await invoke<void>("storage_write", {
@@ -192,7 +253,7 @@ export const storageReadToLocal = async (
   localPath: string,
   onProgress?: (progress: TransferProgress) => void,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = transferChannel(onProgress);
   try {
     return await invoke<void>("storage_read_to_local", {
@@ -216,7 +277,7 @@ export const storageReadDirToLocal = async (
   localPath: string,
   onProgress?: (progress: TransferProgress) => void,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = transferChannel(onProgress);
   try {
     return await invoke<void>("storage_read_dir_to_local", {
@@ -234,7 +295,7 @@ export const storageWriteFromLocal = async (
   localPath: string,
   onProgress?: (progress: TransferProgress) => void,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = transferChannel(onProgress);
   try {
     return await invoke<void>("storage_write_from_local", {
@@ -248,12 +309,12 @@ export const storageWriteFromLocal = async (
 };
 
 export const storageMkdir = async (path: string): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("storage_mkdir", { path });
 };
 
 export const storageDelete = async (path: string, recursive: boolean): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("storage_delete", { path, recursive });
 };
 
@@ -277,17 +338,17 @@ export interface StorageDeleteManyResult {
 export const storageDeleteMany = async (
   targets: StorageDeleteManyTarget[],
 ): Promise<StorageDeleteManyResult> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<StorageDeleteManyResult>("storage_delete_many", { targets });
 };
 
 export const storageRename = async (oldPath: string, newPath: string): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("storage_rename", { old_path: oldPath, new_path: newPath });
 };
 
 export const storageInfo = async (path: string): Promise<StorageInfo> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<StorageInfo>("storage_info", { path });
 };
 
@@ -295,17 +356,17 @@ export const storageInfo = async (path: string): Promise<StorageInfo> => {
 // modern firmware aliases `/int` onto the SD card, so `storage_info("/int")`
 // reports the SD's numbers, not the internal namespace's actual footprint.
 export const storageDu = async (path: string): Promise<number> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<number>("storage_du", { path });
 };
 
 export const storageTimestamp = async (path: string): Promise<number> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<number>("storage_timestamp", { path });
 };
 
 export const storageTarExtract = async (tarPath: string, outPath: string): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("storage_tar_extract", { tar_path: tarPath, out_path: outPath });
 };
 
@@ -317,30 +378,138 @@ export const cancelTransfer = (): Promise<void> =>
         operationId: activeTransferOperationId,
       });
 
+// ── Backup and recovery commands ──────────────────────────────────────────
+
+let activeBackupOperationId: number | null = null;
+let activeRestorePreviewOperationId: number | null = null;
+
+function recoveryChannel(
+  kind: "backup" | "restore_preview",
+  operationId: number,
+  onProgress?: (progress: RecoveryProgress) => void,
+): Channel<RecoveryProgress> {
+  const channel = new Channel<RecoveryProgress>((progress) => {
+    if (progress.operationId !== operationId) {
+      return;
+    }
+    if (kind === "backup") {
+      activeBackupOperationId = progress.operationId;
+    } else {
+      activeRestorePreviewOperationId = progress.operationId;
+    }
+    onProgress?.(progress);
+  });
+  return channel;
+}
+
+function clearRecoveryOperation(
+  kind: "backup" | "restore_preview",
+  operationId: number | null,
+): void {
+  if (kind === "backup" && activeBackupOperationId === operationId) {
+    activeBackupOperationId = null;
+  }
+  if (
+    kind === "restore_preview" &&
+    activeRestorePreviewOperationId === operationId
+  ) {
+    activeRestorePreviewOperationId = null;
+  }
+}
+
+/** Create a streamed, versioned backup directory without overwriting a target. */
+export async function backupCreate(
+  destinationPath: string,
+  roots: string[],
+  onProgress?: (progress: RecoveryProgress) => void,
+): Promise<BackupSummary> {
+  await modeTransition;
+  const operationId = await invoke<number>("backup_begin");
+  activeBackupOperationId = operationId;
+  const progress = recoveryChannel("backup", operationId, onProgress);
+  try {
+    return await invoke<BackupSummary>("backup_create", {
+      operation_id: operationId,
+      destination_path: destinationPath,
+      roots,
+      on_progress: progress,
+    });
+  } finally {
+    clearRecoveryOperation("backup", operationId);
+  }
+}
+
+/**
+ * Validate a backup and inspect device collisions. This is strictly read-only;
+ * successful responses always carry `dryRun: true`.
+ */
+export async function backupRestorePreview(
+  backupPath: string,
+  onProgress?: (progress: RecoveryProgress) => void,
+): Promise<RestorePreview> {
+  await modeTransition;
+  const operationId = await invoke<number>("backup_restore_preview_begin");
+  activeRestorePreviewOperationId = operationId;
+  const progress = recoveryChannel("restore_preview", operationId, onProgress);
+  try {
+    return await invoke<RestorePreview>("backup_restore_preview", {
+      operation_id: operationId,
+      backup_path: backupPath,
+      on_progress: progress,
+    });
+  } finally {
+    clearRecoveryOperation("restore_preview", operationId);
+  }
+}
+
+export const cancelBackup = (): Promise<void> =>
+  activeBackupOperationId === null
+    ? Promise.resolve()
+    : invoke<void>("cancel_backup", {
+        operationId: activeBackupOperationId,
+      });
+
+export const cancelRestorePreview = (): Promise<void> =>
+  activeRestorePreviewOperationId === null
+    ? Promise.resolve()
+    : invoke<void>("cancel_restore_preview", {
+        operationId: activeRestorePreviewOperationId,
+      });
+
 // ── Device extended commands ──────────────────────────────────────────────
 
-export const powerInfo = (): Promise<Record<string, string>> =>
-  invoke<Record<string, string>>("power_info");
+export const powerInfo = async (): Promise<Record<string, string>> => {
+  await modeTransition;
+  return invoke<Record<string, string>>("power_info");
+};
 
 /** Full key/value map from RPC system.device_info — much richer than DeviceInfo. */
-export const deviceInfoAll = (): Promise<Record<string, string>> =>
-  invoke<Record<string, string>>("device_info_all");
+export const deviceInfoAll = async (): Promise<Record<string, string>> => {
+  await modeTransition;
+  return invoke<Record<string, string>>("device_info_all");
+};
 
 export const reboot = (mode: number): Promise<void> =>
   invoke<void>("reboot", { mode });
 
 /** Round-trip ping latency in milliseconds. */
-export const ping = (): Promise<number> => invoke<number>("ping");
+export const ping = async (): Promise<number> => {
+  await modeTransition;
+  return invoke<number>("ping");
+};
 
 // ── Screen streaming commands ───────────────────────────────────────────
 
 /** Start streaming the Flipper's screen. Emits "screen-frame" events with base64 RGBA data. */
 export const screenStreamStart = (): Promise<void> =>
-  invoke<void>("screen_stream_start");
+  changeMode("screen_stream_start");
+
+/** Ask the connected Flipper to unlock its desktop during screen streaming. */
+export const screenUnlock = (): Promise<void> => invoke<void>("screen_unlock");
 
 /** Stop streaming the Flipper's screen. */
-export const screenStreamStop = (): Promise<void> =>
-  invoke<void>("screen_stream_stop");
+export const screenStreamStop = (pendingInputs?: Promise<void>): Promise<void> =>
+  changeMode("screen_stream_stop", pendingInputs);
 
 /**
  * Send a button input event to the Flipper.
@@ -354,7 +523,7 @@ export const sendInputEvent = (key: number, inputType: number): Promise<void> =>
 
 /** Enter CLI mode: stops RPC session and starts streaming serial output. */
 export const cliStart = (): Promise<void> =>
-  invoke<void>("cli_start");
+  changeMode("cli_start");
 
 /** Send a text command to the Flipper CLI. */
 export const cliSend = (input: string): Promise<void> =>
@@ -366,19 +535,19 @@ export const cliInterrupt = (): Promise<void> =>
 
 /** Leave CLI mode and re-enter RPC mode. */
 export const cliStop = (): Promise<void> =>
-  invoke<void>("cli_stop");
+  changeMode("cli_stop");
 
 // ── App control (launch/exit Flipper apps) ──────────────────────────────
 
 /** Launch a Flipper app by name with optional CLI-style args. */
 export const appStart = async (name: string, args: string): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("app_start", { name, args });
 };
 
 /** Exit the currently running Flipper app. */
 export const appExit = async (): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("app_exit");
 };
 
@@ -387,13 +556,13 @@ export const appExit = async (): Promise<void> => {
  * TX continues until {@link subghzTxStop} is called. Mirrors the iOS app.
  */
 export const subghzTxStart = async (path: string): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("subghz_tx_start", { path });
 };
 
 /** Stop an in-progress Sub-GHz replay (ButtonRelease + AppExit). */
 export const subghzTxStop = async (): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("subghz_tx_stop");
 };
 
@@ -455,7 +624,7 @@ export const subghzScan = async (
   cached?: SubGhzEntry[],
   onProgress?: (progress: ScanProgressPayload) => void,
 ): Promise<SubGhzEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = scanChannel("subghz", onProgress);
   try {
     return await invoke<SubGhzEntry[]>("subghz_scan", {
@@ -485,7 +654,7 @@ export const infraredScan = async (
   cached?: IrEntry[],
   onProgress?: (progress: ScanProgressPayload) => void,
 ): Promise<IrEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = scanChannel("infrared", onProgress);
   try {
     return await invoke<IrEntry[]>("infrared_scan", {
@@ -515,7 +684,7 @@ export const nfcScan = async (
   cached?: NfcEntry[],
   onProgress?: (progress: ScanProgressPayload) => void,
 ): Promise<NfcEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = scanChannel("nfc", onProgress);
   try {
     return await invoke<NfcEntry[]>("nfc_scan", {
@@ -539,7 +708,7 @@ export const nfcCancelScan = (): Promise<void> =>
  * Used to merge freshly-uploaded files into the library without a full rescan.
  */
 export const nfcParsePaths = async (paths: string[]): Promise<NfcEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<NfcEntry[]>("nfc_parse_paths", { paths });
 };
 
@@ -555,7 +724,7 @@ export const rfidScan = async (
   cached?: RfidEntry[],
   onProgress?: (progress: ScanProgressPayload) => void,
 ): Promise<RfidEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = scanChannel("rfid", onProgress);
   try {
     return await invoke<RfidEntry[]>("rfid_scan", {
@@ -575,7 +744,7 @@ export const rfidCancelScan = (): Promise<void> =>
 
 /** Parse only the given `.rfid` paths — no directory walk. */
 export const rfidParsePaths = async (paths: string[]): Promise<RfidEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<RfidEntry[]>("rfid_parse_paths", { paths });
 };
 
@@ -593,7 +762,7 @@ export const badusbScan = async (
   cached?: BadUsbEntry[],
   onProgress?: (progress: ScanProgressPayload) => void,
 ): Promise<BadUsbEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = scanChannel("badusb", onProgress);
   try {
     return await invoke<BadUsbEntry[]>("badusb_scan", {
@@ -643,7 +812,7 @@ export const libraryPrewalk = async (
   roots: string[],
   excludedDirs: string[],
 ): Promise<PrewalkDirStat[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   let operationId: number | null = null;
   const onProgress = new Channel<PrewalkProgress>((progress) => {
     operationId = progress.operationId;
@@ -668,7 +837,7 @@ export const libraryPrewalk = async (
 
 /** parse only BadUSB / BadKB `.txt` paths */
 export const badusbParsePaths = async (paths: string[]): Promise<BadUsbEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<BadUsbEntry[]>("badusb_parse_paths", { paths });
 };
 
@@ -687,7 +856,7 @@ export const appsScan = async (
   cached?: AppEntry[],
   onProgress?: (progress: ScanProgressPayload) => void,
 ): Promise<AppEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   const progress = scanChannel("apps", onProgress);
   try {
     return await invoke<AppEntry[]>("apps_scan", {
@@ -715,7 +884,7 @@ export const appsParsePaths = async (
   paths: string[],
   roots: string[],
 ): Promise<AppEntry[]> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<AppEntry[]>("apps_parse_paths", { paths, roots });
 };
 
@@ -725,7 +894,7 @@ export const appsParsePaths = async (
  * the file has no embedded icon.
  */
 export const appsReadIcon = async (path: string): Promise<string | null> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<string | null>("apps_read_icon", { path });
 };
 
@@ -737,7 +906,7 @@ export const appsReadIcon = async (path: string): Promise<string | null> => {
 // frontend-only after each `gpioSetPull` call.
 
 export const gpioSnapshot = async (): Promise<GpioSnapshot> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<GpioSnapshot>("gpio_snapshot");
 };
 
@@ -745,12 +914,12 @@ export const gpioSetMode = async (
   pin: GpioPinName,
   mode: GpioMode,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("gpio_set_mode", { pin, mode });
 };
 
 export const gpioGetMode = async (pin: GpioPinName): Promise<GpioMode> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<GpioMode>("gpio_get_mode", { pin });
 };
 
@@ -758,12 +927,12 @@ export const gpioSetPull = async (
   pin: GpioPinName,
   pull: GpioPull,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("gpio_set_pull", { pin, pull });
 };
 
 export const gpioReadPin = async (pin: GpioPinName): Promise<0 | 1> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<0 | 1>("gpio_read_pin", { pin });
 };
 
@@ -771,7 +940,7 @@ export const gpioWritePin = async (
   pin: GpioPinName,
   value: 0 | 1,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("gpio_write_pin", { pin, value });
 };
 
@@ -783,17 +952,17 @@ export const gpioPulsePin = async (
   pin: GpioPinName,
   durationMs: number,
 ): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("gpio_pulse_pin", { pin, durationMs });
 };
 
 export const gpioGetOtg = async (): Promise<boolean> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<boolean>("gpio_get_otg");
 };
 
 export const gpioSetOtg = async (on: boolean): Promise<void> => {
-  await awaitCliCleanup();
+  await modeTransition;
   return invoke<void>("gpio_set_otg", { on });
 };
 

@@ -165,11 +165,15 @@ impl Transport for BleTransport {
                 if remaining.is_zero() {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "BLE read timeout"));
                 }
-                let (ng, wr) = self
-                    .rx
-                    .cv
-                    .wait_timeout(g, remaining)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (ng, wr) = match self.rx.cv.wait_timeout(g, remaining) {
+                    Ok(result) => result,
+                    Err(poisoned) => {
+                        tracing::warn!(
+                            "BLE receive-buffer condition wait was poisoned; recovering"
+                        );
+                        poisoned.into_inner()
+                    }
+                };
                 g = ng;
                 if wr.timed_out() && g.bytes.len() < from_rx && !g.closed {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "BLE read timeout"));
@@ -215,11 +219,13 @@ impl Transport for BleTransport {
             if remaining.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "BLE read timeout"));
             }
-            let (ng, wr) = self
-                .rx
-                .cv
-                .wait_timeout(g, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (ng, wr) = match self.rx.cv.wait_timeout(g, remaining) {
+                Ok(result) => result,
+                Err(poisoned) => {
+                    tracing::warn!("BLE receive-buffer condition wait was poisoned; recovering");
+                    poisoned.into_inner()
+                }
+            };
             g = ng;
             if wr.timed_out() && g.bytes.is_empty() && !g.closed {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "BLE read timeout"));

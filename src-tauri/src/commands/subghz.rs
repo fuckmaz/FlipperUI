@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use tauri::{ipc::Channel, State};
 
-use crate::commands::client::with_connection;
 use crate::commands::library_scan::{run_library_scan, ScanProgressEvent};
 use crate::commands::path::DevicePath;
 use crate::error::Result;
+use crate::flipper::library_walk;
 use crate::flipper::subghz::{self, SubGhzEntry};
 use crate::operation::{require_cancelled, OperationName};
 use crate::state::AppState;
@@ -36,33 +36,20 @@ pub async fn subghz_scan(
         total: 0,
         current_path: root.to_string(),
     });
-    let root = root.into_string();
-    let excluded_dirs = excluded_dirs
-        .into_iter()
-        .map(DevicePath::into_string)
-        .collect::<Vec<_>>();
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let _operation = operation;
-        run_library_scan(
-            client,
-            cancelled,
-            operation_id,
-            on_progress,
-            &[&root],
-            cached,
-            |e| e.path.clone(),
-            |client, cached_map, cancelled, on_progress| {
-                subghz::scan_library(
-                    client,
-                    &root,
-                    &excluded_dirs,
-                    cached_map,
-                    cancelled,
-                    on_progress,
-                )
-            },
-        )
-    })
+    let _operation = operation;
+    run_library_scan(
+        Arc::clone(&state.connection_owner),
+        cancelled,
+        operation_id,
+        on_progress,
+        vec![root],
+        excluded_dirs,
+        false,
+        cached,
+        |entry| &entry.path,
+        |file| library_walk::has_extension_ci(&file.path, ".sub"),
+        subghz::scan_index_batch,
+    )
     .await
 }
 

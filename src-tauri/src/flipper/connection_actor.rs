@@ -9,6 +9,7 @@
 //! and acknowledged transition on the actor thread. All live AppState command
 //! paths submit work to this owner; no shared FlipperClient slot remains.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -25,11 +26,13 @@ use crate::flipper::client::FlipperClient;
 use crate::flipper::framing::{
     read_message_until, write_message, DeadlineReadError, MAX_FRAME_SIZE,
 };
+use crate::flipper::gpio;
 use crate::flipper::session::check_response;
 use crate::flipper::transport::TransportKind;
 use crate::flipper::{BLE_TIMEOUT_SCREEN, SERIAL_TIMEOUT_NORMAL, SERIAL_TIMEOUT_SCREEN};
 use crate::pb;
 use crate::pb::main::Content;
+use crate::pb_gpio;
 use crate::pb_gui;
 use crate::pb_system;
 use crate::state::ConnectionMode;
@@ -258,13 +261,104 @@ pub struct RpcResponse {
 type ActorResult<T> = std::result::Result<T, ConnectionActorError>;
 
 trait RpcJob: Send {
-    fn execute(self: Box<Self>, client: &mut FlipperClient) -> JobDisposition;
+    fn execute(
+        self: Box<Self>,
+        client: &mut FlipperClient,
+        gpio_safety: &mut GpioSafetyState,
+    ) -> JobDisposition;
     fn reject(self: Box<Self>, error: ConnectionActorError);
 }
 
 struct TypedRpcJob<T, F> {
     work: F,
+    safety_hook: Option<GpioSafetyHook<T>>,
     reply: oneshot::Sender<ActorResult<T>>,
+}
+
+type GpioSafetyHook<T> = Box<
+    dyn FnOnce(&FlipperResult<T>, &mut FlipperClient, &mut GpioSafetyState) -> Option<Arc<str>>
+        + Send,
+>;
+
+#[derive(Default)]
+struct GpioSafetyState {
+    asserted_pins: BTreeSet<i32>,
+    otg_on: bool,
+}
+
+impl GpioSafetyState {
+    fn is_safe(&self) -> bool {
+        self.asserted_pins.is_empty() && !self.otg_on
+    }
+
+    fn cleanup_pin(
+        &mut self,
+        client: &mut FlipperClient,
+        pin: pb_gpio::GpioPin,
+    ) -> std::result::Result<(), Arc<str>> {
+        let mut errors = Vec::with_capacity(2);
+        for _ in 0..2 {
+            match gpio::write_pin(client, pin, 0) {
+                Ok(()) => {
+                    self.asserted_pins.remove(&(pin as i32));
+                    return Ok(());
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        Err(format!(
+            "could not confirm LOW for GPIO {}: {}",
+            pin.as_str_name(),
+            errors.join("; ")
+        )
+        .into())
+    }
+
+    fn cleanup_otg(&mut self, client: &mut FlipperClient) -> std::result::Result<(), Arc<str>> {
+        let mut errors = Vec::with_capacity(2);
+        for _ in 0..2 {
+            match gpio::set_otg_mode(client, pb_gpio::GpioOtgMode::Off) {
+                Ok(()) => {
+                    self.otg_on = false;
+                    return Ok(());
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        Err(format!("could not confirm GPIO OTG OFF: {}", errors.join("; ")).into())
+    }
+
+    fn cleanup_all(&mut self, client: &mut FlipperClient) -> std::result::Result<(), Arc<str>> {
+        let pins: Vec<_> = self.asserted_pins.iter().copied().collect();
+        let mut failures = Vec::new();
+        for raw_pin in pins {
+            match pb_gpio::GpioPin::try_from(raw_pin) {
+                Ok(pin) => {
+                    if let Err(error) = self.cleanup_pin(client, pin) {
+                        failures.push(error.to_string());
+                    }
+                }
+                Err(_) => {
+                    self.asserted_pins.remove(&raw_pin);
+                    failures.push(format!("tracked invalid GPIO pin value {raw_pin}"));
+                }
+            }
+        }
+        if self.otg_on {
+            if let Err(error) = self.cleanup_otg(client) {
+                failures.push(error.to_string());
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "GPIO safe-output cleanup is indeterminate: {}",
+                failures.join("; ")
+            )
+            .into())
+        }
+    }
 }
 
 impl<T, F> RpcJob for TypedRpcJob<T, F>
@@ -272,10 +366,33 @@ where
     T: Send + 'static,
     F: FnOnce(&mut FlipperClient) -> FlipperResult<T> + Send + 'static,
 {
-    fn execute(self: Box<Self>, client: &mut FlipperClient) -> JobDisposition {
-        let Self { work, reply } = *self;
-        match panic::catch_unwind(AssertUnwindSafe(|| work(client))) {
-            Ok(result) if result.as_ref().is_err_and(is_fatal_transport_error) => {
+    fn execute(
+        self: Box<Self>,
+        client: &mut FlipperClient,
+        gpio_safety: &mut GpioSafetyState,
+    ) -> JobDisposition {
+        let Self {
+            work,
+            safety_hook,
+            reply,
+        } = *self;
+        match panic::catch_unwind(AssertUnwindSafe(|| {
+            let result = work(client);
+            let safety_cause = safety_hook.and_then(|hook| hook(&result, client, gpio_safety));
+            (result, safety_cause)
+        })) {
+            Ok((_result, Some(cause))) => {
+                let reply_cause = Arc::clone(&cause);
+                JobDisposition::Fatal {
+                    cause,
+                    reply: Box::new(move || {
+                        let _ = reply.send(Err(ConnectionActorError::ConnectionLost {
+                            cause: reply_cause,
+                        }));
+                    }),
+                }
+            }
+            Ok((result, None)) if result.as_ref().is_err_and(is_fatal_transport_error) => {
                 let cause: Arc<str> = match result.as_ref() {
                     Err(error) => error.to_string().into(),
                     Ok(_) => unreachable!("fatal result must contain an error"),
@@ -287,7 +404,7 @@ where
                     }),
                 }
             }
-            Ok(result) => {
+            Ok((result, None)) => {
                 // Cancellation belongs to the caller. A dropped receiver must
                 // never panic or take down the connection owner.
                 let _ = reply.send(result.map_err(ConnectionActorError::Device));
@@ -338,9 +455,14 @@ impl StartScreenStreamRequest {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ScreenAction {
+    Key { key: i32, input_type: i32 },
+    Unlock,
+}
+
 struct ScreenInputRequest {
-    key: i32,
-    input_type: i32,
+    action: ScreenAction,
     reply: oneshot::Sender<ActorResult<()>>,
 }
 
@@ -676,6 +798,13 @@ impl ConnectionHandle {
             .unwrap_or(Err(ConnectionActorError::ActorStopped))
     }
 
+    /// Ask the desktop service to unlock without interrupting frame delivery.
+    pub(crate) async fn unlock_screen(&self) -> ActorResult<()> {
+        self.submit_screen_action(ScreenAction::Unlock)?
+            .await
+            .unwrap_or(Err(ConnectionActorError::ActorStopped))
+    }
+
     /// Acknowledge and leave actor-owned screen streaming mode.
     #[allow(dead_code)]
     pub(crate) async fn stop_screen_stream(&self) -> ActorResult<()> {
@@ -716,7 +845,173 @@ impl ConnectionHandle {
             .unwrap_or(Err(ConnectionActorError::ActorStopped))
     }
 
+    pub(crate) async fn gpio_set_pin_mode(
+        &self,
+        pin: pb_gpio::GpioPin,
+        mode: pb_gpio::GpioPinMode,
+    ) -> ActorResult<()> {
+        self.execute_safety_rpc(
+            move |client| gpio::set_pin_mode(client, pin, mode),
+            move |result, client, safety| {
+                if result.is_ok() {
+                    match mode {
+                        pb_gpio::GpioPinMode::Input => {
+                            safety.asserted_pins.remove(&(pin as i32));
+                        }
+                        pb_gpio::GpioPinMode::Output => {
+                            // Do not expose an output using an unknown retained
+                            // latch value. A mode change only succeeds once LOW
+                            // has been confirmed by a separate RPC.
+                            safety.asserted_pins.insert(pin as i32);
+                            return safety.cleanup_pin(client, pin).err();
+                        }
+                    }
+                }
+                None
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn gpio_write_pin(
+        &self,
+        pin: pb_gpio::GpioPin,
+        value: u32,
+    ) -> ActorResult<()> {
+        self.execute_safety_rpc(
+            move |client| gpio::write_pin(client, pin, value),
+            move |result, client, safety| match (value, result) {
+                (1, Ok(())) => {
+                    safety.asserted_pins.insert(pin as i32);
+                    None
+                }
+                (1, Err(_)) => {
+                    safety.asserted_pins.insert(pin as i32);
+                    safety.cleanup_pin(client, pin).err()
+                }
+                (0, Ok(())) => {
+                    safety.asserted_pins.remove(&(pin as i32));
+                    None
+                }
+                (0, Err(_)) if safety.asserted_pins.contains(&(pin as i32)) => {
+                    safety.cleanup_pin(client, pin).err()
+                }
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn gpio_pulse_pin(
+        &self,
+        pin: pb_gpio::GpioPin,
+        duration: Duration,
+    ) -> ActorResult<std::result::Result<(), gpio::GpioPulseFailure>> {
+        self.execute_safety_rpc(
+            move |client| Ok(gpio::pulse_pin(client, pin, duration)),
+            move |result, _client, safety| {
+                let Ok(outcome) = result else {
+                    return None;
+                };
+                match outcome {
+                    Ok(()) => {
+                        safety.asserted_pins.remove(&(pin as i32));
+                        None
+                    }
+                    Err(failure) => {
+                        match failure.pin_state {
+                            gpio::GpioPulsePinState::LowConfirmed => {
+                                safety.asserted_pins.remove(&(pin as i32));
+                            }
+                            gpio::GpioPulsePinState::Indeterminate => {
+                                safety.asserted_pins.insert(pin as i32);
+                            }
+                            gpio::GpioPulsePinState::Unchanged => {}
+                        }
+                        if failure.pin_state == gpio::GpioPulsePinState::Indeterminate
+                            || is_fatal_transport_error(&failure.primary_error)
+                            || failure.low_errors.iter().any(is_fatal_transport_error)
+                        {
+                            Some(
+                                format!(
+                                    "GPIO pulse on {} could not preserve a safe connection",
+                                    pin.as_str_name()
+                                )
+                                .into(),
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                }
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn gpio_set_otg(&self, on: bool) -> ActorResult<()> {
+        let mode = if on {
+            pb_gpio::GpioOtgMode::On
+        } else {
+            pb_gpio::GpioOtgMode::Off
+        };
+        self.execute_safety_rpc(
+            move |client| gpio::set_otg_mode(client, mode),
+            move |result, client, safety| match (on, result) {
+                (true, Ok(())) => {
+                    safety.otg_on = true;
+                    None
+                }
+                (true, Err(_)) => {
+                    safety.otg_on = true;
+                    safety.cleanup_otg(client).err()
+                }
+                (false, Ok(())) => {
+                    safety.otg_on = false;
+                    None
+                }
+                (false, Err(_)) if safety.otg_on => safety.cleanup_otg(client).err(),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn reset_gpio_outputs(&self) -> ActorResult<()> {
+        self.execute_safety_rpc(
+            |_client| Ok(()),
+            |_result, client, safety| safety.cleanup_all(client).err(),
+        )
+        .await
+    }
+
+    async fn execute_safety_rpc<T, F, H>(&self, work: F, safety_hook: H) -> ActorResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut FlipperClient) -> FlipperResult<T> + Send + 'static,
+        H: FnOnce(&FlipperResult<T>, &mut FlipperClient, &mut GpioSafetyState) -> Option<Arc<str>>
+            + Send
+            + 'static,
+    {
+        let reply = self.submit_rpc_with_safety(work, Some(Box::new(safety_hook)))?;
+        reply
+            .await
+            .unwrap_or(Err(ConnectionActorError::ActorStopped))
+    }
+
     fn submit_rpc<T, F>(&self, work: F) -> ActorResult<oneshot::Receiver<ActorResult<T>>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut FlipperClient) -> FlipperResult<T> + Send + 'static,
+    {
+        self.submit_rpc_with_safety(work, None)
+    }
+
+    fn submit_rpc_with_safety<T, F>(
+        &self,
+        work: F,
+        safety_hook: Option<GpioSafetyHook<T>>,
+    ) -> ActorResult<oneshot::Receiver<ActorResult<T>>>
     where
         T: Send + 'static,
         F: FnOnce(&mut FlipperClient) -> FlipperResult<T> + Send + 'static,
@@ -737,7 +1032,11 @@ impl ConnectionHandle {
         }
 
         let (reply, receiver) = oneshot::channel();
-        let command = ActorCommand::RunRpc(Box::new(TypedRpcJob { work, reply }));
+        let command = ActorCommand::RunRpc(Box::new(TypedRpcJob {
+            work,
+            safety_hook,
+            reply,
+        }));
 
         self.commands.try_send(command).map_err(map_send_error)?;
         Ok(receiver)
@@ -791,6 +1090,13 @@ impl ConnectionHandle {
             return Err(ConnectionActorError::InvalidScreenInputType(input_type));
         }
 
+        self.submit_screen_action(ScreenAction::Key { key, input_type })
+    }
+
+    fn submit_screen_action(
+        &self,
+        action: ScreenAction,
+    ) -> ActorResult<oneshot::Receiver<ActorResult<()>>> {
         let _admission = self.lock_admission();
         let current = self.state();
         if current != ConnectionState::ScreenStreaming {
@@ -800,8 +1106,7 @@ impl ConnectionHandle {
         let (reply, receiver) = oneshot::channel();
         self.commands
             .try_send(ActorCommand::ScreenInput(ScreenInputRequest {
-                key,
-                input_type,
+                action,
                 reply,
             }))
             .map_err(map_send_error)?;
@@ -1074,6 +1379,7 @@ fn actor_thread(
     let mut client = Some(client);
     let mut commands = commands;
     let mut pending = Vec::new();
+    let mut gpio_safety = GpioSafetyState::default();
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         run_actor(
             &mut client,
@@ -1086,6 +1392,7 @@ fn actor_thread(
             &screen_frames,
             &cli_output,
             rpc_limits,
+            &mut gpio_safety,
         )
     }));
 
@@ -1106,6 +1413,16 @@ fn actor_thread(
     };
 
     drain_pending(&mut commands, &mut pending);
+    if !gpio_safety.is_safe() {
+        if let Some(client) = client.as_mut() {
+            if let Err(error) =
+                panic::catch_unwind(AssertUnwindSafe(|| gpio_safety.cleanup_all(client)))
+                    .unwrap_or_else(|_| Err(Arc::<str>::from("GPIO cleanup panicked")))
+            {
+                tracing::error!(%error, "disconnecting with indeterminate GPIO safe-output cleanup");
+            }
+        }
+    }
     if panic::catch_unwind(AssertUnwindSafe(|| drop(client.take()))).is_err() {
         tracing::error!("Flipper client panicked while being dropped");
     }
@@ -1142,6 +1459,7 @@ fn run_actor(
     screen_frames: &watch::Sender<Option<pb::Main>>,
     cli_output: &broadcast::Sender<CliOutputEvent>,
     rpc_limits: RpcDispatchLimits,
+    gpio_safety: &mut GpioSafetyState,
 ) -> ActorExit {
     let mut next_cli_session_id = 1u64;
     while let Some(command) = commands.blocking_recv() {
@@ -1193,7 +1511,7 @@ fn run_actor(
                     job.reject(ConnectionActorError::ActorStopped);
                     return ActorExit::ChannelClosed;
                 };
-                match job.execute(client) {
+                match job.execute(client, gpio_safety) {
                     JobDisposition::Continue => {}
                     JobDisposition::Fatal { cause, reply } => {
                         return ActorExit::Fatal { cause, reply };
@@ -1250,6 +1568,18 @@ fn run_actor(
                     request.reject(ConnectionActorError::ActorStopped);
                     return ActorExit::ChannelClosed;
                 };
+                if let Err(cause) = gpio_safety.cleanup_all(client) {
+                    let reply = request.reply;
+                    let reply_cause = Arc::clone(&cause);
+                    return ActorExit::Fatal {
+                        cause,
+                        reply: Box::new(move || {
+                            let _ = reply.send(Err(ConnectionActorError::ConnectionLost {
+                                cause: reply_cause,
+                            }));
+                        }),
+                    };
+                }
                 match execute_start_screen_stream(
                     client,
                     request,
@@ -1354,6 +1684,18 @@ fn run_actor(
                     request.reject(ConnectionActorError::ActorStopped);
                     return ActorExit::ChannelClosed;
                 };
+                if let Err(cause) = gpio_safety.cleanup_all(client) {
+                    let reply = request.reply;
+                    let reply_cause = Arc::clone(&cause);
+                    return ActorExit::Fatal {
+                        cause,
+                        reply: Box::new(move || {
+                            let _ = reply.send(Err(ConnectionActorError::ConnectionLost {
+                                cause: reply_cause,
+                            }));
+                        }),
+                    };
+                }
                 let session_id = next_cli_session_id;
                 next_cli_session_id = next_cli_session_id.wrapping_add(1).max(1);
                 match execute_enter_cli(
@@ -2567,59 +2909,63 @@ fn execute_screen_input(
     limits: RpcDispatchLimits,
     held_keys: &mut [bool; 6],
 ) -> ScreenCommandDisposition {
-    let ScreenInputRequest {
-        key,
-        input_type,
-        reply,
-    } = request;
+    let ScreenInputRequest { action, reply } = request;
     let execution = panic::catch_unwind(AssertUnwindSafe(|| {
-        // Preserve one-shot SHORT/LONG compatibility, but do not synthesize a
-        // nested PRESS/RELEASE when the frontend is already driving the full
-        // qFlipper lifecycle for a held keyboard or pointer key.
-        if matches!(input_type, INPUT_SHORT | INPUT_LONG) && !held_keys[key as usize] {
-            perform_expanded_screen_input(
-                client,
-                admission_state,
-                key,
-                input_type,
-                active_command_id,
-                screen_frames,
-                limits,
-                held_keys,
-            )
-        } else {
-            match perform_screen_ack_command(
-                client,
-                admission_state,
+        let content = match action {
+            // Expand one-shot gestures only if the frontend is not already
+            // driving the physical PRESS / RELEASE lifecycle for this key.
+            ScreenAction::Key { key, input_type }
+                if matches!(input_type, INPUT_SHORT | INPUT_LONG) && !held_keys[key as usize] =>
+            {
+                return perform_expanded_screen_input(
+                    client,
+                    admission_state,
+                    key,
+                    input_type,
+                    active_command_id,
+                    screen_frames,
+                    limits,
+                    held_keys,
+                );
+            }
+            ScreenAction::Key { key, input_type } => {
                 Content::GuiSendInputEventRequest(pb_gui::SendInputEventRequest {
                     key,
                     r#type: input_type,
-                }),
-                active_command_id,
-                screen_frames,
-                limits,
-            ) {
-                AckExecution::Resolved { result, stream_end } => {
-                    if result.is_ok() {
-                        if input_type == INPUT_PRESS {
-                            held_keys[key as usize] = true;
-                        } else if input_type == INPUT_RELEASE {
-                            held_keys[key as usize] = false;
-                        }
-                    }
-                    finish_input_after_ack(
-                        client,
-                        admission_state,
-                        active_command_id,
-                        screen_frames,
-                        limits,
-                        held_keys,
-                        result,
-                        stream_end,
-                    )
-                }
-                execution => execution,
+                })
             }
+            ScreenAction::Unlock => {
+                Content::DesktopUnlockRequest(crate::pb_desktop::UnlockRequest {})
+            }
+        };
+        match perform_screen_ack_command(
+            client,
+            admission_state,
+            content,
+            active_command_id,
+            screen_frames,
+            limits,
+        ) {
+            AckExecution::Resolved { result, stream_end } => {
+                if let (Ok(()), ScreenAction::Key { key, input_type }) = (&result, action) {
+                    if input_type == INPUT_PRESS {
+                        held_keys[key as usize] = true;
+                    } else if input_type == INPUT_RELEASE {
+                        held_keys[key as usize] = false;
+                    }
+                }
+                finish_input_after_ack(
+                    client,
+                    admission_state,
+                    active_command_id,
+                    screen_frames,
+                    limits,
+                    held_keys,
+                    result,
+                    stream_end,
+                )
+            }
+            execution => execution,
         }
     }));
 
@@ -2657,8 +3003,7 @@ fn execute_screen_input(
                 );
                 if publication == ScreenTerminalPublication::Shutdown {
                     return ScreenCommandDisposition::Shutdown(ScreenInputRequest {
-                        key,
-                        input_type,
+                        action,
                         reply,
                     });
                 }
@@ -2670,11 +3015,7 @@ fn execute_screen_input(
             } else if ConnectionState::from_byte(admission_state.load(Ordering::Acquire))
                 == ConnectionState::ShuttingDown
             {
-                ScreenCommandDisposition::Shutdown(ScreenInputRequest {
-                    key,
-                    input_type,
-                    reply,
-                })
+                ScreenCommandDisposition::Shutdown(ScreenInputRequest { action, reply })
             } else {
                 let _ = reply.send(result);
                 ScreenCommandDisposition::Continue
@@ -2683,11 +3024,9 @@ fn execute_screen_input(
         AckExecution::Fatal(result) => {
             ScreenCommandDisposition::Actor(fatal_unit_exit(result, reply))
         }
-        AckExecution::Shutdown => ScreenCommandDisposition::Shutdown(ScreenInputRequest {
-            key,
-            input_type,
-            reply,
-        }),
+        AckExecution::Shutdown => {
+            ScreenCommandDisposition::Shutdown(ScreenInputRequest { action, reply })
+        }
     }
 }
 
@@ -3596,6 +3935,7 @@ mod tests {
         written: Arc<Mutex<Vec<u8>>>,
         write_chunks: Arc<Mutex<Vec<Vec<u8>>>>,
         write_timeouts: Arc<Mutex<Vec<Duration>>>,
+        expired_reads_since_write: Arc<Mutex<Duration>>,
         read_calls: Arc<AtomicUsize>,
         waiting_reads: Arc<AtomicUsize>,
         block_empty_reads: Arc<AtomicBool>,
@@ -3631,6 +3971,7 @@ mod tests {
         unread: VecDeque<u8>,
         timeout: Duration,
         kind: TransportKind,
+        rpc_start_reply: Option<&'static [u8]>,
     }
 
     impl InteractiveTransport {
@@ -3644,6 +3985,7 @@ mod tests {
                 written: Arc::new(Mutex::new(Vec::new())),
                 write_chunks: Arc::new(Mutex::new(Vec::new())),
                 write_timeouts: Arc::new(Mutex::new(Vec::new())),
+                expired_reads_since_write: Arc::new(Mutex::new(Duration::ZERO)),
                 read_calls: Arc::new(AtomicUsize::new(0)),
                 waiting_reads: Arc::new(AtomicUsize::new(0)),
                 block_empty_reads: Arc::new(AtomicBool::new(false)),
@@ -3659,6 +4001,7 @@ mod tests {
                     unread: VecDeque::new(),
                     timeout: SERIAL_TIMEOUT_NORMAL,
                     kind,
+                    rpc_start_reply: None,
                 },
                 probe,
             )
@@ -3730,6 +4073,7 @@ mod tests {
                     input = next;
                     self.probe.waiting_reads.fetch_sub(1, Ordering::SeqCst);
                     if timeout.timed_out() && input.is_empty() {
+                        *self.probe.expired_reads_since_write.lock().unwrap() += self.timeout;
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "interactive read timeout",
@@ -3748,6 +4092,12 @@ mod tests {
             self.probe.written.lock().unwrap().extend_from_slice(bytes);
             self.probe.write_chunks.lock().unwrap().push(bytes.to_vec());
             self.probe.write_timeouts.lock().unwrap().push(self.timeout);
+            *self.probe.expired_reads_since_write.lock().unwrap() = Duration::ZERO;
+            if bytes == CLI_START_RPC_SESSION {
+                if let Some(reply) = self.rpc_start_reply.take() {
+                    self.probe.push_bytes(reply.iter().copied());
+                }
+            }
             Ok(())
         }
 
@@ -4985,6 +5335,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn screen_unlock_requires_stream_and_routes_frames_through_rejection_and_success() {
+        for kind in [TransportKind::Serial, TransportKind::Ble] {
+            let (handle, probe) = interactive_handle(Vec::new(), kind);
+            assert!(bounded(handle.unlock_screen()).await.is_err());
+            assert!(probe.write_chunks().is_empty());
+            let frames = handle.subscribe_screen_frames();
+            acknowledge_start(&handle, &probe).await;
+            for status in [1, 0] {
+                let expected = probe.flushes.load(Ordering::Acquire) + 1;
+                let issue = async {
+                    wait_for_count(&probe.flushes, expected).await;
+                    let request = probe.decoded_writes().pop().unwrap();
+                    assert!(matches!(
+                        request.content,
+                        Some(Content::DesktopUnlockRequest(_))
+                    ));
+                    probe.push(screen_frame(expected as u8));
+                    probe.push(response_with_status(request.command_id, false, status));
+                };
+                let (result, ()) = tokio::join!(bounded(handle.unlock_screen()), issue);
+                if status == 0 {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(ConnectionActorError::Device(FlipperError::Rpc {
+                            status: 1,
+                            ..
+                        }))
+                    ));
+                }
+                assert_eq!(*frames.borrow(), Some(screen_frame(expected as u8)));
+                assert_eq!(handle.state(), ConnectionState::ScreenStreaming);
+            }
+            acknowledge_stop(&handle, &probe).await;
+            shutdown(&handle).await;
+        }
+    }
+
+    #[tokio::test]
     async fn screen_input_expands_short_and_long_and_serializes_matching_acks() {
         let (handle, probe) = interactive_handle(Vec::new(), TransportKind::Serial);
         let frames = handle.subscribe_screen_frames();
@@ -5613,6 +6003,170 @@ mod tests {
 
         assert!(dropped.load(Ordering::Acquire));
         assert_eq!(handle.state(), ConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drives_tracked_gpio_low_and_otg_off_before_transport_drop() {
+        let (handle, probe) = scripted_handle(
+            vec![
+                response(1, false),
+                response(2, false),
+                response(3, false),
+                response(4, false),
+            ],
+            false,
+        );
+
+        handle
+            .gpio_write_pin(pb_gpio::GpioPin::Pc0, 1)
+            .await
+            .unwrap();
+        handle.gpio_set_otg(true).await.unwrap();
+        shutdown(&handle).await;
+
+        let messages = decode_messages(&probe.written.lock().unwrap());
+        let writes: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message.content.as_ref() {
+                Some(Content::GpioWritePin(write)) => Some((write.pin, write.value)),
+                _ => None,
+            })
+            .collect();
+        let otg_modes: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message.content.as_ref() {
+                Some(Content::GpioSetOtgMode(mode)) => Some(mode.mode),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            writes,
+            vec![
+                (pb_gpio::GpioPin::Pc0 as i32, 1),
+                (pb_gpio::GpioPin::Pc0 as i32, 0)
+            ]
+        );
+        assert_eq!(
+            otg_modes,
+            vec![
+                pb_gpio::GpioOtgMode::On as i32,
+                pb_gpio::GpioOtgMode::Off as i32
+            ]
+        );
+        assert!(probe.dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn gpio_reset_confirms_low_and_keeps_actor_connected() {
+        let (handle, probe) = scripted_handle(vec![response(1, false), response(2, false)], false);
+
+        handle
+            .gpio_write_pin(pb_gpio::GpioPin::Pa7, 1)
+            .await
+            .unwrap();
+        handle.reset_gpio_outputs().await.unwrap();
+
+        assert_eq!(handle.state(), ConnectionState::Rpc);
+        let messages = decode_messages(&probe.written.lock().unwrap());
+        let values: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message.content.as_ref() {
+                Some(Content::GpioWritePin(write)) => Some(write.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, vec![1, 0]);
+        shutdown(&handle).await;
+    }
+
+    #[tokio::test]
+    async fn enabling_gpio_output_confirms_low_before_returning() {
+        let (handle, probe) = scripted_handle(vec![response(1, false), response(2, false)], false);
+
+        handle
+            .gpio_set_pin_mode(pb_gpio::GpioPin::Pa4, pb_gpio::GpioPinMode::Output)
+            .await
+            .unwrap();
+
+        assert_eq!(handle.state(), ConnectionState::Rpc);
+        let messages = decode_messages(&probe.written.lock().unwrap());
+        assert!(matches!(
+            messages[0].content.as_ref(),
+            Some(Content::GpioSetPinMode(_))
+        ));
+        assert!(matches!(
+            messages[1].content.as_ref(),
+            Some(Content::GpioWritePin(write))
+                if write.pin == pb_gpio::GpioPin::Pa4 as i32 && write.value == 0
+        ));
+        shutdown(&handle).await;
+    }
+
+    #[tokio::test]
+    async fn indeterminate_gpio_reset_forces_disconnect_before_reply() {
+        let (handle, probe) = scripted_handle(
+            vec![
+                response(1, false),
+                response_with_status(2, false, 1),
+                response_with_status(3, false, 1),
+                response_with_status(4, false, 1),
+                response_with_status(5, false, 1),
+            ],
+            false,
+        );
+
+        handle
+            .gpio_write_pin(pb_gpio::GpioPin::Pb2, 1)
+            .await
+            .unwrap();
+        let reset = handle.reset_gpio_outputs().await;
+
+        assert!(matches!(
+            reset,
+            Err(ConnectionActorError::ConnectionLost { .. })
+        ));
+        assert_eq!(handle.state(), ConnectionState::Disconnected);
+        assert!(probe.dropped.load(Ordering::Acquire));
+        assert_eq!(
+            decode_messages(&probe.written.lock().unwrap())
+                .iter()
+                .filter(|message| {
+                    matches!(message.content.as_ref(), Some(Content::GpioWritePin(_)))
+                })
+                .count(),
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_job_cleans_asserted_gpio_before_publishing_disconnect() {
+        let (handle, probe) = scripted_handle(vec![response(1, false), response(2, false)], false);
+        handle
+            .gpio_write_pin(pb_gpio::GpioPin::Pc3, 1)
+            .await
+            .unwrap();
+
+        let fatal = handle
+            .execute_legacy_rpc::<(), _>(|_| {
+                Err(FlipperError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "scripted fatal job",
+                )))
+            })
+            .await;
+
+        assert!(matches!(fatal, Err(ConnectionActorError::Device(_))));
+        assert_eq!(handle.state(), ConnectionState::Disconnected);
+        let values: Vec<_> = decode_messages(&probe.written.lock().unwrap())
+            .into_iter()
+            .filter_map(|message| match message.content {
+                Some(Content::GpioWritePin(write)) => Some(write.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, vec![1, 0]);
+        assert!(probe.dropped.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -6632,12 +7186,18 @@ mod tests {
     async fn cli_output_lag_is_explicit_and_resubscribe_recovers_at_current_tail() {
         let (handle, probe) = interactive_handle(vec![response(1, false)], TransportKind::Serial);
         let mut slow = handle.subscribe_cli_output();
-        bounded(handle.enter_cli()).await.unwrap();
+        let mut publication_witness = handle.subscribe_cli_output();
+        let session_id = enter_interactive_cli(&handle, &mut publication_witness).await;
 
         for marker in 0..(DEFAULT_CLI_OUTPUT_CAPACITY + 8) {
             probe.push_bytes([marker as u8]);
-            wait_for_input_empty(&probe).await;
-            tokio::task::yield_now().await;
+            assert_eq!(
+                bounded(publication_witness.recv()).await.unwrap(),
+                CliOutputEvent::Data {
+                    session_id,
+                    bytes: vec![marker as u8],
+                }
+            );
         }
         assert!(matches!(
             bounded(slow.recv()).await,
@@ -6648,7 +7208,8 @@ mod tests {
         probe.push_bytes([0xF5]);
         assert!(matches!(
             bounded(resumed.recv()).await.unwrap(),
-            CliOutputEvent::Data { session_id: 1, bytes } if bytes == [0xF5]
+            CliOutputEvent::Data { session_id: event_session, bytes }
+                if event_session == session_id && bytes == [0xF5]
         ));
         assert_eq!(handle.state(), ConnectionState::Cli);
         shutdown(&handle).await;
@@ -6684,14 +7245,18 @@ mod tests {
 
     #[tokio::test]
     async fn cli_exit_uses_one_absolute_deadline_and_timeout_is_fatal() {
+        let budget = Duration::from_millis(90);
         let config = ActorConfig {
             rpc_limits: RpcDispatchLimits {
-                response_deadline: Duration::from_millis(90),
+                response_deadline: budget,
                 ..RpcDispatchLimits::default()
             },
         };
-        let (transport, probe) =
+        let (mut transport, probe) =
             InteractiveTransport::new(vec![response(1, false)], TransportKind::Serial);
+        // Reply on the transport thread so even a delayed test runner sends
+        // the prompt before the next read. A prompt must not trigger a ping.
+        transport.rpc_start_reply = Some(b">: ");
         let handle = ConnectionHandle::spawn_with_config(
             FlipperClient::new(Box::new(transport)),
             4,
@@ -6701,20 +7266,19 @@ mod tests {
         .unwrap();
         bounded(handle.enter_cli()).await.unwrap();
 
-        let started = Instant::now();
-        let exit = handle.submit_exit_cli().unwrap();
-        wait_for_write_chunk(&probe, CLI_START_RPC_SESSION).await;
-        // A prompt is not a firmware handoff. Only the exact echoed command
-        // marker followed by an exact protobuf ping may publish RPC.
-        probe.push_bytes(b">: ".iter().copied());
-        let result = receive(exit).await;
+        let result = bounded(handle.exit_cli()).await;
         assert!(matches!(
             result,
             Err(ConnectionActorError::Protocol(
                 ConnectionProtocolError::CliHandoffDeadlineExceeded { deadline_ms: 90 }
             ))
         ));
-        assert!(started.elapsed() < Duration::from_millis(500));
+        // Count only fully expired transport waits. Scheduler stalls and the
+        // separate pre-exit drain are outside the handoff's I/O budget.
+        assert_eq!(probe.write_chunks().last().unwrap(), CLI_START_RPC_SESSION);
+        let write_budget = *probe.write_timeouts.lock().unwrap().last().unwrap();
+        assert!(write_budget <= budget);
+        assert!(*probe.expired_reads_since_write.lock().unwrap() <= write_budget);
         assert_eq!(handle.state(), ConnectionState::Disconnected);
         assert!(probe.dropped.load(Ordering::Acquire));
     }

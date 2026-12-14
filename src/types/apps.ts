@@ -8,6 +8,7 @@ export interface AppEntry {
   root: string;
   /** File modification time (epoch seconds) from the last scan. */
   mtime: number | null;
+  md5?: string | null;
 }
 
 export interface AppScanProgress {

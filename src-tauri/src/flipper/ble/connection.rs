@@ -20,6 +20,7 @@ use crate::flipper::ble::{OVERFLOW_CHAR, RPC_STATE_CHAR, RX_CHAR, TX_CHAR};
 use crate::flipper::client::FlipperClient;
 use crate::flipper::connection_actor::ConnectionHandle;
 use crate::state::{classify_ble_task, BleTaskDisposition};
+use crate::sync::recover_lock;
 
 fn map_btle_err(err: impl std::fmt::Display) -> FlipperError {
     let s = err.to_string();
@@ -347,10 +348,7 @@ async fn run_notification_task(task: NotificationTask) {
         return;
     }
     {
-        let mut completion = state
-            .ble_session_completion
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut completion = recover_lock(&state.ble_session_completion, "ble-session-completion");
         if completion
             .as_ref()
             .is_some_and(|owned| owned.id == session_id)
@@ -358,11 +356,7 @@ async fn run_notification_task(task: NotificationTask) {
             completion.take();
         }
     }
-    state
-        .ble_cancel_tx
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+    recover_lock(&state.ble_cancel_tx, "ble-cancel-slot").take();
     let owner = current_ble_owner_to_signal(&state.connection_owner);
     if let Some(owner) = owner {
         let _ = owner.shutdown().await;
@@ -372,9 +366,7 @@ async fn run_notification_task(task: NotificationTask) {
 fn current_ble_owner_to_signal(
     owner: &std::sync::Mutex<Option<ConnectionHandle>>,
 ) -> Option<ConnectionHandle> {
-    owner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    recover_lock(owner, "connection-owner")
         .as_ref()
         .filter(|owner| owner.transport_kind() == crate::flipper::transport::TransportKind::Ble)
         .cloned()

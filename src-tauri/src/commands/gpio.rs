@@ -4,13 +4,14 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::client::{
-    connection_handle, execute_connection, retire_connection_owner, with_connection,
+    connection_handle, map_actor_error, retire_connection_owner, with_connection,
 };
 use crate::error::{FlipperError, Result};
 use crate::flipper::diag;
 use crate::flipper::gpio;
 use crate::pb_gpio;
 use crate::state::AppState;
+use crate::sync::recover_lock;
 
 // Re-export the snapshot types so the frontend's generated bindings (and
 // `tauri::generate_handler!`) can find them through the commands module.
@@ -136,12 +137,12 @@ pub async fn gpio_snapshot(state: State<'_, AppState>) -> Result<GpioSnapshot> {
 
 #[tauri::command]
 pub async fn gpio_set_mode(pin: String, mode: String, state: State<'_, AppState>) -> Result<()> {
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let pin = parse_pin(&pin)?;
-        let mode = parse_mode(&mode)?;
-        gpio::set_pin_mode(client, pin, mode)
-    })
-    .await
+    let pin = parse_pin(&pin)?;
+    let mode = parse_mode(&mode)?;
+    connection_handle(&state.connection_owner)?
+        .gpio_set_pin_mode(pin, mode)
+        .await
+        .map_err(map_actor_error)
 }
 
 #[tauri::command]
@@ -181,12 +182,12 @@ pub async fn gpio_read_pin(pin: String, state: State<'_, AppState>) -> Result<u8
 
 #[tauri::command]
 pub async fn gpio_write_pin(pin: String, value: u8, state: State<'_, AppState>) -> Result<()> {
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let pin = parse_pin(&pin)?;
-        let value = parse_output_value(value)?;
-        gpio::write_pin(client, pin, value)
-    })
-    .await
+    let pin = parse_pin(&pin)?;
+    let value = parse_output_value(value)?;
+    connection_handle(&state.connection_owner)?
+        .gpio_write_pin(pin, value)
+        .await
+        .map_err(map_actor_error)
 }
 
 /// Pulse one output pin HIGH and then LOW while retaining exclusive access to
@@ -203,10 +204,10 @@ pub async fn gpio_pulse_pin(
     let duration = parse_pulse_duration(duration_ms)?;
     let owner = Arc::clone(&state.connection_owner);
     let handle = connection_handle(&owner)?;
-    let outcome = execute_connection(&handle, move |client| {
-        Ok(gpio::pulse_pin(client, pin, duration))
-    })
-    .await?;
+    let outcome = handle
+        .gpio_pulse_pin(pin, duration)
+        .await
+        .map_err(map_actor_error)?;
 
     let failure = match outcome {
         Ok(()) => return Ok(()),
@@ -223,12 +224,7 @@ pub async fn gpio_pulse_pin(
         let _lifecycle = lifecycle.lock().await;
         if retire_connection_owner(&owner, &handle) {
             let _ = handle.shutdown().await;
-            if let Some(cancel) = state
-                .ble_cancel_tx
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
+            if let Some(cancel) = recover_lock(&state.ble_cancel_tx, "ble-cancel-slot").take() {
                 let _ = cancel.send(());
             }
             let _ = app.emit("flipper-disconnected", &reason);
@@ -251,15 +247,21 @@ pub async fn gpio_get_otg(state: State<'_, AppState>) -> Result<bool> {
 
 #[tauri::command]
 pub async fn gpio_set_otg(on: bool, state: State<'_, AppState>) -> Result<()> {
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let mode = if on {
-            pb_gpio::GpioOtgMode::On
-        } else {
-            pb_gpio::GpioOtgMode::Off
-        };
-        gpio::set_otg_mode(client, mode)
-    })
-    .await
+    connection_handle(&state.connection_owner)?
+        .gpio_set_otg(on)
+        .await
+        .map_err(map_actor_error)
+}
+
+/// Drive every output asserted through this connection LOW and disable OTG.
+/// A cleanup that cannot be confirmed retires the actor rather than returning
+/// an indeterminate transport to callers.
+#[tauri::command]
+pub async fn gpio_reset_outputs(state: State<'_, AppState>) -> Result<()> {
+    connection_handle(&state.connection_owner)?
+        .reset_gpio_outputs()
+        .await
+        .map_err(map_actor_error)
 }
 
 #[cfg(test)]

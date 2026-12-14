@@ -7,6 +7,7 @@ use crate::commands::library_scan::{run_library_scan, ScanProgressEvent};
 use crate::commands::path::DevicePath;
 use crate::error::Result;
 use crate::flipper::badusb::{self, BadUsbEntry};
+use crate::flipper::library_walk;
 use crate::operation::{require_cancelled, OperationName};
 use crate::state::AppState;
 
@@ -31,36 +32,20 @@ pub async fn badusb_scan(
         total: 0,
         current_path: usb_root.to_string(),
     });
-    let usb_root = usb_root.into_string();
-    let kb_root = kb_root.into_string();
-    let excluded_dirs = excluded_dirs
-        .into_iter()
-        .map(DevicePath::into_string)
-        .collect::<Vec<_>>();
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let _operation = operation;
-        run_library_scan(
-            client,
-            cancelled,
-            operation_id,
-            on_progress,
-            &[&usb_root, &kb_root],
-            cached,
-            |e| e.path.clone(),
-            |client, cached_map, cancelled, on_progress| {
-                let roots: &[(&str, &str)] =
-                    &[(usb_root.as_str(), "usb"), (kb_root.as_str(), "kb")];
-                badusb::scan_library(
-                    client,
-                    roots,
-                    &excluded_dirs,
-                    cached_map,
-                    cancelled,
-                    on_progress,
-                )
-            },
-        )
-    })
+    let _operation = operation;
+    run_library_scan(
+        Arc::clone(&state.connection_owner),
+        cancelled,
+        operation_id,
+        on_progress,
+        vec![usb_root, kb_root],
+        excluded_dirs,
+        true,
+        cached,
+        |entry| &entry.path,
+        |file| library_walk::has_extension_ci(&file.path, ".txt"),
+        badusb::scan_index_batch,
+    )
     .await
 }
 

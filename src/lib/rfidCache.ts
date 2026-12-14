@@ -1,50 +1,25 @@
-/**
- * On-disk cache for the RFID library scan, keyed by device UID.
- * Mirrors `nfcCache.ts`.
- */
-import { LazyStore } from "@tauri-apps/plugin-store";
 import type { RfidEntry } from "../types/rfid";
+import {
+  libraryCacheRepository,
+  type BasicLibraryCache,
+} from "./libraryCacheRepository";
 
-const STORE_FILE = "rfid-cache.json";
+type DeviceCache = BasicLibraryCache<RfidEntry>;
 
-interface DeviceCache {
-  scannedAt: number;
-  entries: RfidEntry[];
-}
-
-type CacheMap = Record<string, DeviceCache>;
-
-const store = new LazyStore(STORE_FILE, {
-  defaults: {},
-  autoSave: true,
-});
-
-const ROOT_KEY = "cache";
-
-async function readAll(): Promise<CacheMap> {
-  return (await store.get<CacheMap>(ROOT_KEY)) ?? {};
-}
-
-export async function loadRfidCache(uid: string): Promise<DeviceCache | null> {
-  const all = await readAll();
-  return all[uid] ?? null;
+export function loadRfidCache(uid: string): Promise<DeviceCache | null> {
+  return libraryCacheRepository.load(uid, "rfid");
 }
 
 export async function saveRfidCache(
   uid: string,
   entries: RfidEntry[],
 ): Promise<void> {
-  const all = await readAll();
-  all[uid] = { scannedAt: Date.now(), entries };
-  await store.set(ROOT_KEY, all);
+  await libraryCacheRepository.mutate(uid, "rfid", () => ({
+    cache: { scannedAt: Date.now(), entries },
+    result: undefined,
+  }));
 }
 
-export async function clearRfidCache(uid?: string): Promise<void> {
-  if (!uid) {
-    await store.set(ROOT_KEY, {});
-    return;
-  }
-  const all = await readAll();
-  delete all[uid];
-  await store.set(ROOT_KEY, all);
+export function clearRfidCache(uid?: string): Promise<void> {
+  return libraryCacheRepository.clear("rfid", uid);
 }

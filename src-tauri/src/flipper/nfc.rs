@@ -20,12 +20,10 @@
 //! useful for the library view (the file size covers that need).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{FlipperError, Result};
+use crate::error::Result;
 use crate::flipper::client::FlipperClient;
 use crate::flipper::library_walk;
 use crate::flipper::storage;
@@ -51,59 +49,53 @@ pub struct NfcEntry {
     pub size: u32,
     #[serde(default)]
     pub mtime: Option<u32>,
+    #[serde(default)]
+    pub md5: Option<String>,
 }
 
 /// Recursively scan `root` for `.nfc` files, parse them, and return the list.
 /// Mirrors [`crate::flipper::infrared::scan_library`] — mtime-based cache
 /// hits skip re-reads over serial.
-pub fn scan_library(
+pub fn scan_index_batch(
     client: &mut FlipperClient,
-    root: &str,
-    excluded: &[String],
+    files: &[library_walk::IndexedFile],
     cached: &HashMap<String, NfcEntry>,
-    cancelled: &Arc<AtomicBool>,
-    on_progress: library_walk::ScanProgress,
 ) -> Result<Vec<NfcEntry>> {
-    let mut files: Vec<(String, u32)> = Vec::new();
-    walk_dir(client, root, excluded, &mut files)?;
-
-    let total = files.len() as u32;
     let mut entries = Vec::with_capacity(files.len());
-
-    for (idx, (path, size)) in files.iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(FlipperError::TransferCancelled);
-        }
-        on_progress(idx as u32, total, path);
-
-        let current_mtime = storage::storage_timestamp(client, path).ok();
-        if let (Some(mtime), Some(cached_entry)) = (current_mtime, cached.get(path)) {
-            if cached_entry.mtime == Some(mtime) && cached_entry.size == *size {
+    for file in files {
+        let current_mtime = storage::storage_timestamp(client, &file.path).ok();
+        if let Some(cached_entry) = cached.get(&file.path) {
+            if library_walk::cache_is_fresh(
+                cached_entry.mtime,
+                cached_entry.size,
+                cached_entry.md5.as_deref(),
+                current_mtime,
+                file,
+                library_walk::CacheIntegrity::TimestampAndSize,
+            ) {
                 let mut hit = cached_entry.clone();
-                hit.mtime = Some(mtime);
-                hit.size = *size;
+                hit.mtime = current_mtime;
+                hit.size = file.size;
+                hit.md5 = file.md5.clone();
                 entries.push(hit);
                 continue;
             }
         }
-
-        let bytes = match storage::storage_read(client, path, |_, _| {}, || false) {
+        let bytes = match storage::storage_read(client, &file.path, |_, _| {}, || false) {
             Ok(b) => b,
             Err(e) => {
-                tracing::warn!(?e, %path, "skipping unreadable .nfc file");
+                tracing::warn!(?e, path = %file.path, "skipping unreadable .nfc file");
                 continue;
             }
         };
-
         let text = String::from_utf8_lossy(&bytes);
-        let name = library_walk::file_basename(path).to_string();
-        let mut entry = parse_nfc(path, &name, &text);
-        entry.size = *size;
+        let name = library_walk::file_basename(&file.path).to_string();
+        let mut entry = parse_nfc(&file.path, &name, &text);
+        entry.size = file.size;
         entry.mtime = current_mtime;
+        entry.md5 = file.md5.clone();
         entries.push(entry);
     }
-
-    on_progress(total, total, "");
     Ok(entries)
 }
 
@@ -150,29 +142,6 @@ pub fn parse_paths(client: &mut FlipperClient, paths: &[String]) -> Result<Vec<N
     Ok(entries)
 }
 
-fn walk_dir(
-    client: &mut FlipperClient,
-    dir: &str,
-    excluded: &[String],
-    out: &mut Vec<(String, u32)>,
-) -> Result<()> {
-    if library_walk::is_excluded(dir, excluded) {
-        return Ok(());
-    }
-    let files = storage::storage_list(client, dir)?;
-    for f in files {
-        let child = library_walk::join_path(dir, &f.name)?;
-        if f.r#type == 1 {
-            walk_dir(client, &child, excluded, out)?;
-        } else if library_walk::has_extension_ci(&f.name, ".nfc")
-            && !library_walk::is_excluded(&child, excluded)
-        {
-            out.push((child, f.size));
-        }
-    }
-    Ok(())
-}
-
 /// Parse a `.nfc` file's text header. Stops scanning once we've seen the
 /// keys we care about — block data can be KBs and we don't need it for
 /// library rows.
@@ -187,6 +156,7 @@ pub fn parse_nfc(path: &str, name: &str, text: &str) -> NfcEntry {
         mifare_type: None,
         size: 0,
         mtime: None,
+        md5: None,
     };
 
     for line in text.lines() {

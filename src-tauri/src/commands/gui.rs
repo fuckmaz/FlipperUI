@@ -57,6 +57,15 @@ pub async fn send_input_event(key: i32, input_type: i32, state: State<'_, AppSta
         .map_err(map_actor_error)
 }
 
+/// The firmware decides whether to honor this explicit desktop request.
+#[tauri::command]
+pub async fn screen_unlock(state: State<'_, AppState>) -> Result<()> {
+    connection_handle(&state.connection_owner)?
+        .unlock_screen()
+        .await
+        .map_err(map_actor_error)
+}
+
 /// Stop the stream with the actor's acknowledged transition. No fixed sleep,
 /// secondary reader, or transport handoff participates in this operation.
 #[tauri::command]

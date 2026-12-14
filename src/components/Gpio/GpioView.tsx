@@ -22,21 +22,31 @@ import {
   type GpioObservedMode,
   type GpioPinName,
   type GpioPull,
-  type HeaderPin,
 } from "../../types/gpio";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
-import flipperOutlineUrl from "../../assets/flipper-outline.svg";
+import flipperOutlineUrl from "../../assets/flipper-logo.svg";
+import { ActionLog } from "./ActionLog";
+import { GpioLegend } from "./GpioLegend";
 import { GpioTopBar } from "./GpioTopBar";
-import { PinColumn } from "./PinColumn";
-import { InfoPinDetail, OtgPinDetail, RpcPinDetail } from "./PinDetail";
+import { PinCard } from "./PinCard";
+import { PinHeader, type PinValueMap } from "./PinHeader";
 import {
   appendBoundedGpioSample,
   type GpioSample,
 } from "./gpioHistory";
+import { CARD_COLUMNS, LOG_LIMIT } from "./gpioLayout";
+import {
+  appendBoundedLogEntry,
+  createLogEntry,
+  type GpioLogEntry,
+} from "./gpioLog";
 
 const SAMPLE_HISTORY = 50;
 const DEFAULT_POLL_MS = 250;
 const BLE_POLL_FLOOR_MS = 500;
+
+/** The 8 RPC-controllable pins, in physical header order — one card each. */
+const RPC_PIN_CARDS = HEADER_PINS.filter((p) => p.kind === "gpio");
 
 /** Per-pin RPC state mirrored from `gpio_snapshot` and live edits. */
 interface RpcPinUiState {
@@ -46,9 +56,6 @@ interface RpcPinUiState {
   pull: GpioPull;
   /** Whether the user has enabled Watch mode on this pin. */
   watching: boolean;
-  /** Last action label rendered in the detail footer. */
-  lastAction: string | null;
-  lastActionAt: number | null;
 }
 
 type RpcPinMap = Record<GpioPinName, RpcPinUiState>;
@@ -63,8 +70,6 @@ const emptyPinMap = (): RpcPinMap =>
         value: null,
         pull: "no" as GpioPull,
         watching: false,
-        lastAction: null,
-        lastActionAt: null,
       },
     ]),
   ) as RpcPinMap;
@@ -79,9 +84,12 @@ const emptySampleMap = (): GpioSampleMap =>
  *
  * Layout:
  *   ┌──────────── top bar (OTG chip · poll slider · reset · refresh) ────────────┐
- *   ├───────────────── pin column ─────────────────┬────── detail card ──────────┤
- *   │  18 header pins, click to select             │  per-pin controls           │
- *   └──────────────────────────────────────────────┴─────────────────────────────┘
+ *   ├────────────────────────── pin header (board) ──────────────────────────────┤
+ *   │  18 pads on the Flipper's top-view outline, click to select                │
+ *   ├────────────────────────── controllable pins ───────────────────────────────┤
+ *   │  grid of 8 control cards — mode, level, pull; live read on the selected    │
+ *   ├──────────────── legend ─────────────────┬────── recent activity ───────────┤
+ *   └─────────────────────────────────────────┴──────────────────────────────────┘
  *
  * State lives entirely in this component — the Zustand store is only used to
  * read connection status. Sample history is immutable state so every poll,
@@ -98,6 +106,15 @@ export function GpioView() {
   const [error, setError] = useState<string | null>(null);
   const [confirmingReset, setConfirmingReset] = useState<boolean>(false);
   const [pollIntervalMs, setPollIntervalMs] = useState<number>(DEFAULT_POLL_MS);
+  // Recent-activity log — newest first, shared across every pin.
+  const [log, setLog] = useState<GpioLogEntry[]>([]);
+
+  /** Record one completed action in the shared activity log. */
+  const pushLog = useCallback((text: string) => {
+    setLog((prev) =>
+      appendBoundedLogEntry(prev, createLogEntry(text), LOG_LIMIT),
+    );
+  }, []);
 
   // Immutable per-pin history makes repeated samples observable to React.
   const [samples, setSamples] = useState<GpioSampleMap>(emptySampleMap);
@@ -160,6 +177,7 @@ export function GpioView() {
       const snap = await gpioSnapshot();
       if (!mountedRef.current) return;
       applySnapshot(snap);
+      pushLog("Snapshot loaded");
     } catch (e) {
       if (mountedRef.current) {
         setError(`Snapshot failed: ${errMsg(e)}`);
@@ -167,7 +185,7 @@ export function GpioView() {
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [applySnapshot]);
+  }, [applySnapshot, pushLog]);
 
   useEffect(() => {
     if (!isConnected) {
@@ -177,6 +195,7 @@ export function GpioView() {
       setSamples(emptySampleMap());
       setOtg(false);
       setError(null);
+      setLog([]);
       return;
     }
     void refresh();
@@ -254,16 +273,6 @@ export function GpioView() {
 
   // ── Mutation helpers ──────────────────────────────────────────────────────
 
-  const markAction = useCallback(
-    (pin: GpioPinName, label: string) => {
-      setPins((prev) => ({
-        ...prev,
-        [pin]: { ...prev[pin], lastAction: label, lastActionAt: Date.now() },
-      }));
-    },
-    [],
-  );
-
   const handleSetMode = useCallback(
     async (pin: GpioPinName, mode: GpioMode) => {
       setBusy(true);
@@ -303,7 +312,7 @@ export function GpioView() {
             }
           }
         }
-        markAction(pin, `Set ${mode.toUpperCase()}`);
+        pushLog(`Set ${pin} ${mode.toUpperCase()}`);
       } catch (e) {
         if (mountedRef.current) {
           setError(`Set mode failed: ${errMsg(e)}`);
@@ -312,7 +321,7 @@ export function GpioView() {
         if (mountedRef.current) setBusy(false);
       }
     },
-    [markAction],
+    [pushLog],
   );
 
   const handleSetPull = useCallback(
@@ -323,13 +332,10 @@ export function GpioView() {
         await gpioSetPull(pin, pull);
         if (!mountedRef.current) return;
         setPins((prev) => ({ ...prev, [pin]: { ...prev[pin], pull } }));
-        markAction(
-          pin,
-          pull === "no"
-            ? "Pull: none"
-            : pull === "up"
-              ? "Pull-up"
-              : "Pull-down",
+        pushLog(
+          `${
+            pull === "no" ? "Pull none" : pull === "up" ? "Pull-up" : "Pull-down"
+          } ${pin}`,
         );
       } catch (e) {
         if (mountedRef.current) {
@@ -339,7 +345,7 @@ export function GpioView() {
         if (mountedRef.current) setBusy(false);
       }
     },
-    [markAction],
+    [pushLog],
   );
 
   const handleWriteValue = useCallback(
@@ -350,7 +356,7 @@ export function GpioView() {
         await gpioWritePin(pin, value);
         if (!mountedRef.current) return;
         setPins((prev) => ({ ...prev, [pin]: { ...prev[pin], value } }));
-        markAction(pin, `Set OUTPUT ${value === 1 ? "HIGH" : "LOW"}`);
+        pushLog(`Set ${pin} OUTPUT ${value === 1 ? "HIGH" : "LOW"}`);
       } catch (e) {
         if (mountedRef.current) {
           setError(`Write ${pin} failed: ${errMsg(e)}`);
@@ -359,7 +365,7 @@ export function GpioView() {
         if (mountedRef.current) setBusy(false);
       }
     },
-    [markAction],
+    [pushLog],
   );
 
   const handlePulse = useCallback(
@@ -370,7 +376,7 @@ export function GpioView() {
         await gpioPulsePin(pin, 100);
         if (!mountedRef.current) return;
         setPins((prev) => ({ ...prev, [pin]: { ...prev[pin], value: 0 } }));
-        markAction(pin, "Pulse 100 ms");
+        pushLog(`Pulse ${pin} 100 ms`);
       } catch (e) {
         if (mountedRef.current) {
           setError(`Pulse ${pin} failed: ${errMsg(e)}`);
@@ -379,7 +385,7 @@ export function GpioView() {
         if (mountedRef.current) setBusy(false);
       }
     },
-    [markAction],
+    [pushLog],
   );
 
   const handleReadNow = useCallback(
@@ -394,7 +400,7 @@ export function GpioView() {
           [pin]: appendBoundedGpioSample(prev[pin], v, SAMPLE_HISTORY),
         }));
         setPins((prev) => ({ ...prev, [pin]: { ...prev[pin], value: v } }));
-        markAction(pin, `Read ${v}`);
+        pushLog(`Read ${pin} ${v}`);
       } catch (e) {
         if (mountedRef.current) {
           setError(`Read ${pin} failed: ${errMsg(e)}`);
@@ -403,7 +409,7 @@ export function GpioView() {
         if (mountedRef.current) setBusy(false);
       }
     },
-    [markAction],
+    [pushLog],
   );
 
   const handleToggleWatch = useCallback((pin: GpioPinName) => {
@@ -421,6 +427,7 @@ export function GpioView() {
         await gpioSetOtg(next);
         if (!mountedRef.current) return;
         setOtg(next);
+        pushLog(`OTG +5V ${next ? "ON" : "OFF"}`);
       } catch (e) {
         if (mountedRef.current) {
           setError(`OTG ${next ? "on" : "off"} failed: ${errMsg(e)}`);
@@ -429,7 +436,7 @@ export function GpioView() {
         if (mountedRef.current) setBusy(false);
       }
     },
-    [],
+    [pushLog],
   );
 
   const handleResetAll = useCallback(async () => {
@@ -444,7 +451,6 @@ export function GpioView() {
         await gpioSetPull(pin, "no");
       }
       if (!mountedRef.current) return;
-      const now = Date.now();
       setPins((prev) => {
         const updated: RpcPinMap = { ...prev };
         for (const pin of RPC_GPIO_PINS) {
@@ -453,14 +459,13 @@ export function GpioView() {
             mode: "input",
             pull: "no",
             watching: false,
-            lastAction: "Reset",
-            lastActionAt: now,
           };
         }
         return updated;
       });
-      // Re-snapshot so the value column reflects what the now-input pins are
-      // floating at.
+      pushLog("Reset all pins");
+      // Re-snapshot so the pads reflect what the now-input pins are floating
+      // at.
       const snap = await gpioSnapshot();
       if (!mountedRef.current) return;
       applySnapshot(snap);
@@ -471,17 +476,14 @@ export function GpioView() {
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [applySnapshot]);
+  }, [applySnapshot, pushLog]);
 
-  // Memoised view-model for the chip strip — keep this above any early
-  // returns so the Hook order stays stable when the connection drops.
-  const chips = useMemo(() => {
-    const out: Record<
-      string,
-      { mode: GpioObservedMode; value: 0 | 1 | null } | undefined
-    > = {};
+  // Live levels for the header pads — keep this above any early returns so the
+  // Hook order stays stable when the connection drops.
+  const padValues = useMemo<PinValueMap>(() => {
+    const out: PinValueMap = {};
     for (const pin of RPC_GPIO_PINS) {
-      out[pin] = { mode: pins[pin].mode, value: pins[pin].value };
+      out[pin] = pins[pin].value;
     }
     return out;
   }, [pins]);
@@ -515,35 +517,74 @@ export function GpioView() {
         </div>
       )}
 
-      <div className="flex-1 min-h-0 grid grid-cols-[minmax(220px,260px)_1fr] gap-0">
-        <aside className="border-r border-border-subtle bg-panel/40 min-h-0 overflow-hidden">
-          <PinColumn
-            selectedPin={selectedPin}
-            onSelect={setSelectedPin}
-            chips={chips}
-            connected={isConnected}
-            otg={otg}
-          />
-        </aside>
-        <main className="min-h-0 overflow-y-auto">
-          <div className="max-w-2xl mx-auto px-4 py-5">
-            <DetailPaneSwitch
-              pin={selected}
-              pins={pins}
+      <main className="flex-1 min-h-0 overflow-y-auto bg-app">
+        <div className="flex flex-col gap-[22px] px-6 py-[22px]">
+          <div className="flex flex-col items-center">
+            <PinHeader
+              selectedPin={selectedPin}
+              onSelect={setSelectedPin}
+              values={padValues}
               otg={otg}
-              busy={busy}
-              samples={samples}
-              onSetMode={handleSetMode}
-              onSetPull={handleSetPull}
-              onToggleWatch={handleToggleWatch}
-              onReadNow={handleReadNow}
-              onWriteValue={handleWriteValue}
-              onPulse={handlePulse}
-              onToggleOtg={handleToggleOtg}
             />
+            {/* Non-controllable pins have no card — surface their note here. */}
+            {selected.kind !== "gpio" && (
+              <p className="mt-2.5 max-w-[680px] text-center text-[11px] text-muted">
+                <span className="terminal-font text-secondary">
+                  {selected.name}
+                </span>{" "}
+                — {selected.note ?? "Not controllable from this view."}
+              </p>
+            )}
           </div>
-        </main>
-      </div>
+
+          <section>
+            <div className="mb-3 flex items-baseline gap-2.5">
+              <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-secondary">
+                Controllable pins
+              </h3>
+              <span className="text-[11px] text-dim">
+                8 RPC pins · INPUT / OUTPUT
+              </span>
+            </div>
+            <div
+              className="grid gap-3"
+              style={{
+                gridTemplateColumns: `repeat(${CARD_COLUMNS}, minmax(0, 1fr))`,
+              }}
+            >
+              {RPC_PIN_CARDS.map((pin) => {
+                const name = pin.name as GpioPinName;
+                const state = pins[name];
+                return (
+                  <PinCard
+                    key={pin.number}
+                    pin={pin}
+                    mode={state.mode}
+                    value={state.value}
+                    pull={state.pull}
+                    watching={state.watching}
+                    samples={samples[name]}
+                    selected={selectedPin === pin.number}
+                    busy={busy}
+                    onSelect={() => setSelectedPin(pin.number)}
+                    onSetMode={(m) => void handleSetMode(name, m)}
+                    onSetPull={(p) => void handleSetPull(name, p)}
+                    onWriteValue={(v) => void handleWriteValue(name, v)}
+                    onToggleWatch={() => handleToggleWatch(name)}
+                    onReadNow={() => void handleReadNow(name)}
+                    onPulse={() => void handlePulse(name)}
+                  />
+                );
+              })}
+            </div>
+          </section>
+
+          <div className="flex flex-wrap gap-[22px]">
+            <GpioLegend />
+            <ActionLog entries={log} />
+          </div>
+        </div>
+      </main>
 
       {confirmingReset && (
         <ConfirmDialog
@@ -558,79 +599,6 @@ export function GpioView() {
       )}
     </div>
   );
-}
-
-// ── Detail pane router ───────────────────────────────────────────────────────
-
-function DetailPaneSwitch({
-  pin,
-  pins,
-  otg,
-  busy,
-  samples,
-  onSetMode,
-  onSetPull,
-  onToggleWatch,
-  onReadNow,
-  onWriteValue,
-  onPulse,
-  onToggleOtg,
-}: {
-  pin: HeaderPin;
-  pins: RpcPinMap;
-  otg: boolean;
-  busy: boolean;
-  samples: GpioSampleMap;
-  onSetMode: (pin: GpioPinName, mode: GpioMode) => void;
-  onSetPull: (pin: GpioPinName, pull: GpioPull) => void;
-  onToggleWatch: (pin: GpioPinName) => void;
-  onReadNow: (pin: GpioPinName) => void;
-  onWriteValue: (pin: GpioPinName, value: 0 | 1) => void;
-  onPulse: (pin: GpioPinName) => void;
-  onToggleOtg: (on: boolean) => void;
-}) {
-  // Pin 1 — +5V OTG: its own dedicated card.
-  if (pin.number === 1) {
-    return (
-      <OtgPinDetail
-        pin={pin}
-        otg={otg}
-        busy={busy}
-        // No per-pin action log for OTG — keep the footer empty.
-        lastAction={null}
-        lastActionAt={null}
-        onToggleOtg={onToggleOtg}
-      />
-    );
-  }
-
-  // RPC pin — full controls.
-  if (pin.kind === "gpio") {
-    const name = pin.name as GpioPinName;
-    const state = pins[name];
-    return (
-      <RpcPinDetail
-        pin={pin}
-        mode={state.mode}
-        value={state.value}
-        pull={state.pull}
-        watching={state.watching}
-        samples={samples[name]}
-        lastAction={state.lastAction}
-        lastActionAt={state.lastActionAt}
-        busy={busy}
-        onSetMode={(m) => onSetMode(name, m)}
-        onSetPull={(p) => onSetPull(name, p)}
-        onToggleWatch={() => onToggleWatch(name)}
-        onReadNow={() => onReadNow(name)}
-        onWriteValue={(v) => onWriteValue(name, v)}
-        onPulse={() => onPulse(name)}
-      />
-    );
-  }
-
-  // Everything else — power, ground, debug, i2c, 1wire.
-  return <InfoPinDetail pin={pin} />;
 }
 
 // ── Disconnected empty state ─────────────────────────────────────────────────

@@ -12,6 +12,7 @@
     "lint:fix": "eslint . --fix",
     "typecheck": "tsc --noEmit",
     "test:gpio-history": "node --test tests/gpio-history.test.mjs",
+    "test:gpio-log": "node --test tests/gpio-log.test.mjs",
     "test:screen-input": "node --test tests/screen-input.test.mjs",
     "test:settings": "node --test tests/settings.test.mjs",
     "release:prepare": "node scripts/prepare-release.mjs"
@@ -49,8 +50,8 @@
     "globals": "16.4.0",
     "tailwindcss": "^4.2.2",
     "typescript": "~5.8.3",
-    "typescript-eslint": "8.51.0",
-    "vite": "^8.0.16"
+    "typescript-eslint": "8.75.0",
+    "vite": "8.4.3"
   },
   "allowScripts": {
     "fsevents@2.3.3": true

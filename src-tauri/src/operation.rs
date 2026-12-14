@@ -22,6 +22,8 @@ pub enum OperationName {
     AppsScan,
     LibraryPrewalk,
     Firmware,
+    Backup,
+    RestorePreview,
     Export,
 }
 
@@ -32,6 +34,11 @@ enum OperationPhase {
     Committing,
 }
 
+struct MintedOperation {
+    name: OperationName,
+    cancelled: bool,
+}
+
 struct OperationRecord {
     name: OperationName,
     phase: OperationPhase,
@@ -40,6 +47,7 @@ struct OperationRecord {
 
 struct RegistryInner {
     next_id: u64,
+    minted: HashMap<u64, MintedOperation>,
     active: HashMap<u64, OperationRecord>,
 }
 
@@ -117,6 +125,7 @@ impl OperationRegistry {
         Self {
             inner: Mutex::new(RegistryInner {
                 next_id: 0,
+                minted: HashMap::new(),
                 active: HashMap::new(),
             }),
             capacity,
@@ -126,6 +135,82 @@ impl OperationRegistry {
     /// Begin named work. Each public operation name is single-flight so the
     /// frontend cannot silently queue duplicate scans/transfers behind itself.
     pub fn begin(self: &Arc<Self>, name: OperationName) -> Result<OperationLease> {
+        self.insert(name, OperationPhase::Reversible)
+            .map(|(operation_id, cancelled)| OperationLease {
+                registry: Arc::clone(self),
+                operation_id,
+                name,
+                cancelled,
+            })
+    }
+
+    /// Mint an invocation identity without occupying active capacity or the
+    /// operation's single-flight slot. An abandoned frontend dispatch therefore
+    /// cannot leave the operation permanently busy.
+    pub fn mint_id(&self, name: OperationName) -> Result<u64> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| FlipperError::Internal("operation registry is poisoned".into()))?;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        if inner.next_id == 0 {
+            inner.next_id = 1;
+        }
+        let operation_id = inner.next_id;
+        inner.minted.insert(
+            operation_id,
+            MintedOperation {
+                name,
+                cancelled: false,
+            },
+        );
+        Ok(operation_id)
+    }
+
+    /// Atomically consumes a minted identity and starts its work. Consuming the
+    /// identity on every outcome makes replay impossible and ensures a failed
+    /// dispatch cannot retain a latent reservation.
+    pub fn begin_with_id(
+        self: &Arc<Self>,
+        name: OperationName,
+        operation_id: u64,
+    ) -> Result<OperationLease> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| FlipperError::Internal("operation registry is poisoned".into()))?;
+        let minted = inner
+            .minted
+            .remove(&operation_id)
+            .filter(|minted| minted.name == name)
+            .ok_or_else(|| FlipperError::InvalidInput("unknown or stale operation ID".into()))?;
+        if minted.cancelled {
+            return Err(FlipperError::TransferCancelled);
+        }
+        if inner.active.len() >= self.capacity
+            || inner.active.values().any(|record| record.name == name)
+        {
+            return Err(FlipperError::ConnectionBusy);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        inner.active.insert(
+            operation_id,
+            OperationRecord {
+                name,
+                phase: OperationPhase::Reversible,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
+        drop(inner);
+        Ok(OperationLease {
+            registry: Arc::clone(self),
+            operation_id,
+            name,
+            cancelled,
+        })
+    }
+
+    fn insert(&self, name: OperationName, phase: OperationPhase) -> Result<(u64, Arc<AtomicBool>)> {
         let mut inner = self
             .inner
             .lock()
@@ -146,18 +231,11 @@ impl OperationRegistry {
             operation_id,
             OperationRecord {
                 name,
-                phase: OperationPhase::Reversible,
+                phase,
                 cancelled: Arc::clone(&cancelled),
             },
         );
-        drop(inner);
-
-        Ok(OperationLease {
-            registry: Arc::clone(self),
-            operation_id,
-            name,
-            cancelled,
-        })
+        Ok((operation_id, cancelled))
     }
 
     pub fn cancel(&self, name: OperationName, operation_id: u64) -> CancelOutcome {
@@ -165,7 +243,7 @@ impl OperationRegistry {
             return CancelOutcome::Unknown;
         };
         let last_issued_id = inner.next_id;
-        match inner.active.get_mut(&operation_id) {
+        let active_outcome = match inner.active.get_mut(&operation_id) {
             Some(record) if record.name != name => CancelOutcome::Stale,
             Some(record) => match record.phase {
                 OperationPhase::Reversible => {
@@ -176,9 +254,23 @@ impl OperationRegistry {
                 OperationPhase::Cancelled => CancelOutcome::AlreadyRequested,
                 OperationPhase::Committing => CancelOutcome::TooLate,
             },
-            None if operation_id > 0 && operation_id <= last_issued_id => CancelOutcome::Stale,
-            None => CancelOutcome::Unknown,
-        }
+            None => {
+                if let Some(minted) = inner.minted.get_mut(&operation_id) {
+                    if minted.name != name {
+                        CancelOutcome::Stale
+                    } else if std::mem::replace(&mut minted.cancelled, true) {
+                        CancelOutcome::AlreadyRequested
+                    } else {
+                        CancelOutcome::Requested
+                    }
+                } else if operation_id > 0 && operation_id <= last_issued_id {
+                    CancelOutcome::Stale
+                } else {
+                    CancelOutcome::Unknown
+                }
+            }
+        };
+        active_outcome
     }
 
     pub fn begin_commit(&self, name: OperationName, operation_id: u64) -> CommitOutcome {
@@ -318,6 +410,53 @@ mod tests {
             registry.begin(OperationName::Firmware),
             Err(FlipperError::ConnectionBusy)
         ));
+    }
+
+    #[test]
+    fn minted_identity_begins_exactly_once() {
+        let registry = Arc::new(OperationRegistry::with_capacity(1));
+        let operation_id = registry.mint_id(OperationName::Backup).unwrap();
+        assert!(operation_id > 0);
+        let lease = registry
+            .begin_with_id(OperationName::Backup, operation_id)
+            .unwrap();
+        assert_eq!(lease.id(), operation_id);
+        assert!(matches!(
+            registry.begin_with_id(OperationName::Backup, operation_id),
+            Err(FlipperError::InvalidInput(_))
+        ));
+        drop(lease);
+    }
+
+    #[test]
+    fn cancellation_before_dispatch_prevents_minted_work_from_starting() {
+        let registry = Arc::new(OperationRegistry::with_capacity(1));
+        let operation_id = registry.mint_id(OperationName::RestorePreview).unwrap();
+        assert_eq!(
+            registry.cancel(OperationName::RestorePreview, operation_id),
+            CancelOutcome::Requested
+        );
+        assert!(matches!(
+            registry.begin_with_id(OperationName::RestorePreview, operation_id),
+            Err(FlipperError::TransferCancelled)
+        ));
+        assert!(registry.mint_id(OperationName::RestorePreview).is_ok());
+    }
+
+    #[test]
+    fn minted_identity_without_dispatch_does_not_make_operation_busy() {
+        let registry = Arc::new(OperationRegistry::with_capacity(1));
+        let abandoned = registry.mint_id(OperationName::Backup).unwrap();
+        let dispatched = registry.mint_id(OperationName::Backup).unwrap();
+
+        let lease = registry
+            .begin_with_id(OperationName::Backup, dispatched)
+            .unwrap();
+        assert_eq!(
+            registry.cancel(OperationName::Backup, abandoned),
+            CancelOutcome::Requested
+        );
+        drop(lease);
     }
 
     #[test]

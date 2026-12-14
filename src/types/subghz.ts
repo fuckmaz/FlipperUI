@@ -22,6 +22,8 @@ export interface SubGhzEntry {
    * on-disk cache to skip re-reading files whose mtime hasn't moved.
    */
   mtime: number | null;
+  size?: number;
+  md5?: string | null;
 }
 
 export interface ScanProgress {

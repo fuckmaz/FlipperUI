@@ -11,12 +11,10 @@
 //! so future detail views can show it without a re-scan.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{FlipperError, Result};
+use crate::error::Result;
 use crate::flipper::client::FlipperClient;
 use crate::flipper::library_walk;
 use crate::flipper::storage;
@@ -44,81 +42,56 @@ pub struct IrEntry {
     /// File modification time from `storage_timestamp` (epoch seconds).
     #[serde(default)]
     pub mtime: Option<u32>,
+    #[serde(default)]
+    pub size: u32,
+    #[serde(default)]
+    pub md5: Option<String>,
 }
 
 /// Recursively scan `root` for .ir files, parse them, and return the list.
 /// Mirrors [`crate::flipper::subghz::scan_library`] — mtime-based cache
 /// hits skip re-reads over serial.
-pub fn scan_library(
+pub fn scan_index_batch(
     client: &mut FlipperClient,
-    root: &str,
-    excluded: &[String],
+    files: &[library_walk::IndexedFile],
     cached: &HashMap<String, IrEntry>,
-    cancelled: &Arc<AtomicBool>,
-    on_progress: library_walk::ScanProgress,
 ) -> Result<Vec<IrEntry>> {
-    let mut paths: Vec<String> = Vec::new();
-    walk_dir(client, root, excluded, &mut paths)?;
-
-    let total = paths.len() as u32;
-    let mut entries = Vec::with_capacity(paths.len());
-
-    for (idx, path) in paths.iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(FlipperError::TransferCancelled);
-        }
-        on_progress(idx as u32, total, path);
-
-        let current_mtime = storage::storage_timestamp(client, path).ok();
-        if let (Some(mtime), Some(cached_entry)) = (current_mtime, cached.get(path)) {
-            if cached_entry.mtime == Some(mtime) {
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        let current_mtime = storage::storage_timestamp(client, &file.path).ok();
+        if let Some(cached_entry) = cached.get(&file.path) {
+            if library_walk::cache_is_fresh(
+                cached_entry.mtime,
+                cached_entry.size,
+                cached_entry.md5.as_deref(),
+                current_mtime,
+                file,
+                library_walk::CacheIntegrity::TimestampAndSize,
+            ) {
                 let mut hit = cached_entry.clone();
-                hit.mtime = Some(mtime);
+                hit.mtime = current_mtime;
+                hit.size = file.size;
+                hit.md5 = file.md5.clone();
                 entries.push(hit);
                 continue;
             }
         }
-
-        let bytes = match storage::storage_read(client, path, |_, _| {}, || false) {
+        let bytes = match storage::storage_read(client, &file.path, |_, _| {}, || false) {
             Ok(b) => b,
             Err(e) => {
-                tracing::warn!(?e, %path, "skipping unreadable .ir file");
+                tracing::warn!(?e, path = %file.path, "skipping unreadable .ir file");
                 continue;
             }
         };
-
         let text = String::from_utf8_lossy(&bytes);
-        let name = library_walk::file_basename(path).to_string();
-        let mut entry = parse_ir(path, &name, &text);
+        let name = library_walk::file_basename(&file.path).to_string();
+        let mut entry = parse_ir(&file.path, &name, &text);
         entry.mtime = current_mtime;
+        entry.size = file.size;
+        entry.md5 = file.md5.clone();
         entries.push(entry);
     }
-
-    on_progress(total, total, "");
     Ok(entries)
-}
-
-fn walk_dir(
-    client: &mut FlipperClient,
-    dir: &str,
-    excluded: &[String],
-    out: &mut Vec<String>,
-) -> Result<()> {
-    if library_walk::is_excluded(dir, excluded) {
-        return Ok(());
-    }
-    let files = storage::storage_list(client, dir)?;
-    for f in files {
-        let child = library_walk::join_path(dir, &f.name)?;
-        if f.r#type == 1 {
-            walk_dir(client, &child, excluded, out)?;
-        } else if library_walk::has_extension_ci(&f.name, ".ir")
-            && !library_walk::is_excluded(&child, excluded)
-        {
-            out.push(child);
-        }
-    }
-    Ok(())
 }
 
 /// Parse a .ir file's text body. Signals are separated by a `#` line;
@@ -172,6 +145,8 @@ pub fn parse_ir(path: &str, name: &str, text: &str) -> IrEntry {
         name: name.to_string(),
         signals,
         mtime: None,
+        size: 0,
+        md5: None,
     }
 }
 

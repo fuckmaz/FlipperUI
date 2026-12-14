@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::pb;
+use crate::sync::recover_lock;
 
 /// Keep the last N frames so the log can't grow without bound while the app
 /// runs with diagnostics on. 500 entries covers roughly 15 s of screen stream
@@ -52,16 +53,14 @@ pub fn set_enabled(on: bool) {
 }
 
 pub fn clear() {
-    if let Ok(mut b) = buffer().lock() {
-        b.clear();
-    }
+    recover_lock(buffer(), "diagnostic-ring").clear();
 }
 
 pub fn snapshot() -> Vec<DiagEntry> {
-    buffer()
-        .lock()
-        .map(|b| b.iter().cloned().collect())
-        .unwrap_or_default()
+    recover_lock(buffer(), "diagnostic-ring")
+        .iter()
+        .cloned()
+        .collect()
 }
 
 fn now_ms() -> u64 {
@@ -113,12 +112,11 @@ pub fn log_event(kind: impl Into<String>, detail: impl Into<String>) {
 }
 
 fn push(entry: DiagEntry) {
-    if let Ok(mut b) = buffer().lock() {
-        if b.len() == RING_CAP {
-            b.pop_front();
-        }
-        b.push_back(entry);
+    let mut b = recover_lock(buffer(), "diagnostic-ring");
+    if b.len() == RING_CAP {
+        b.pop_front();
     }
+    b.push_back(entry);
 }
 
 fn status_name(status: i32) -> String {

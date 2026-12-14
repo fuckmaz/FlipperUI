@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::{ipc::Channel, AppHandle, Emitter, State};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 
 use crate::commands::client::{
     connection_handle, execute_connection, retire_connection_owner, with_connection,
@@ -17,9 +17,10 @@ use crate::error::{FlipperError, Result};
 use crate::flipper::client::FlipperClient;
 use crate::flipper::library_walk;
 use crate::flipper::storage;
-use crate::operation::{require_cancelled, OperationName, ProgressTracker};
+use crate::operation::{require_cancelled, CommitOutcome, OperationName, ProgressTracker};
 use crate::pb_storage;
 use crate::state::AppState;
+use crate::sync::recover_lock;
 
 fn join_remote(dir: &str, name: &str) -> Result<String> {
     library_walk::join_path(dir, name)
@@ -36,7 +37,10 @@ struct OwnedTempFile {
 impl OwnedTempFile {
     fn allocate(target: &Path, operation_id: u64) -> Result<Self> {
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(|source| FlipperError::LocalIo {
+                action: "creating the download directory",
+                source,
+            })?;
         }
         let base = target
             .file_name()
@@ -54,26 +58,48 @@ impl OwnedTempFile {
                     })
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
+                Err(source) => {
+                    return Err(FlipperError::LocalIo {
+                        action: "creating a unique download temporary file",
+                        source,
+                    })
+                }
             }
         }
         Err(FlipperError::ConnectionBusy)
     }
 
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.writer()?
+            .write_all(data)
+            .map_err(|source| FlipperError::LocalIo {
+                action: "writing a temporary file",
+                source,
+            })?;
+        Ok(())
+    }
+
+    fn writer(&mut self) -> Result<&mut File> {
         self.file
             .as_mut()
-            .ok_or_else(|| FlipperError::Internal("temporary file is closed".into()))?
-            .write_all(data)?;
-        Ok(())
+            .ok_or_else(|| FlipperError::Internal("temporary file is closed".into()))
     }
 
     fn commit(mut self, target: &Path) -> Result<()> {
         if let Some(mut file) = self.file.take() {
-            file.flush()?;
-            file.sync_all()?;
+            file.flush().map_err(|source| FlipperError::LocalIo {
+                action: "flushing a download temporary file",
+                source,
+            })?;
+            file.sync_all().map_err(|source| FlipperError::LocalIo {
+                action: "synchronizing a download temporary file",
+                source,
+            })?;
         }
-        std::fs::rename(&self.path, target)?;
+        std::fs::rename(&self.path, target).map_err(|source| FlipperError::LocalIo {
+            action: "atomically committing a download",
+            source,
+        })?;
         self.committed = true;
         Ok(())
     }
@@ -92,13 +118,24 @@ impl Drop for OwnedTempFile {
     }
 }
 
-fn write_atomic(path: &Path, data: &[u8], operation_id: u64) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut temporary = OwnedTempFile::allocate(path, operation_id)?;
-    temporary.write_all(data)?;
-    temporary.commit(path)
+// Keep replace and cleanup native. Granting the webview rename/remove would
+// also expose those operations across its existing file export scopes.
+#[tauri::command]
+pub async fn write_library_cache(app: AppHandle, contents: String) -> Result<()> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| FlipperError::Internal(error.to_string()))?;
+    tauri::async_runtime::spawn_blocking(move || replace_library_cache(&dir, &contents))
+        .await
+        .map_err(|error| FlipperError::Internal(error.to_string()))?
+}
+
+fn replace_library_cache(dir: &Path, contents: &str) -> Result<()> {
+    let target = dir.join("library-cache-v2.json");
+    let mut temp = OwnedTempFile::allocate(&target, u64::from(std::process::id()))?;
+    temp.write_all(contents.as_bytes())?;
+    temp.commit(&target)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -225,27 +262,43 @@ pub async fn storage_write(
     );
 
     with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let _operation = operation;
+        let operation = operation;
         validate_path(&path)?;
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
             .map_err(|e| FlipperError::Session(format!("base64 decode error: {e}")))?;
 
-        let result = storage::storage_write(
+        let total = bytes.len() as u64;
+        let mut source = std::io::Cursor::new(bytes.as_slice());
+        let summary = storage::storage_write_from_reader(
             client,
             &path,
-            &bytes,
+            &mut source,
+            total,
             |sent, total| {
-                let snapshot = tracker.borrow_mut().update(sent as u64, total as u64);
+                let snapshot = tracker.borrow_mut().update(sent, total);
                 send_transfer_progress(&on_progress, operation_id, snapshot);
             },
             || cancelled.load(Ordering::Acquire),
-        );
-        if result.is_ok() {
-            let total = bytes.len() as u64;
-            let snapshot = tracker.borrow_mut().finish(total, total);
-            send_transfer_progress(&on_progress, operation_id, snapshot);
+            || match operation.begin_commit() {
+                CommitOutcome::Started => Ok(()),
+                CommitOutcome::Cancelled => Err(FlipperError::TransferCancelled),
+                CommitOutcome::Stale => Err(FlipperError::Internal(
+                    "upload operation is no longer active".into(),
+                )),
+            },
+        )?;
+        let remote_md5 = storage::storage_md5sum(client, &path)?;
+        if !summary.md5.eq_ignore_ascii_case(&remote_md5) {
+            storage::storage_delete(client, &path, false)?;
+            return Err(FlipperError::IntegrityMismatch {
+                algorithm: "md5",
+                expected: summary.md5,
+                actual: remote_md5,
+            });
         }
-        result
+        let snapshot = tracker.borrow_mut().finish(total, total);
+        send_transfer_progress(&on_progress, operation_id, snapshot);
+        Ok(())
     })
     .await
 }
@@ -262,51 +315,49 @@ pub async fn storage_read_to_local(
     let operation = state.operations.begin(OperationName::Transfer)?;
     let operation_id = operation.id();
     let cancelled = operation.cancel_token();
-    let tracker = Arc::new(std::sync::Mutex::new(ProgressTracker::default()));
+    let tracker = RefCell::new(ProgressTracker::default());
     send_transfer_progress(
         &on_progress,
         operation_id,
-        tracker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .update(0, 0),
+        tracker.borrow_mut().update(0, 0),
     );
-    let progress_in_job = on_progress.clone();
-    let tracker_in_job = Arc::clone(&tracker);
-    let cancelled_in_job = Arc::clone(&cancelled);
+    let target = PathBuf::from(local_path);
+    let temporary = OwnedTempFile::allocate(&target, operation_id)?;
 
-    let data = with_connection(Arc::clone(&state.connection_owner), move |client| {
+    with_connection(Arc::clone(&state.connection_owner), move |client| {
+        let operation = operation;
+        let mut temporary = temporary;
         validate_path(&path)?;
-        storage::storage_read(
+        let expected_md5 = storage::storage_md5sum(client, &path)?;
+        let summary = storage::storage_read_to_writer(
             client,
             &path,
+            temporary.writer()?,
+            Some(&expected_md5),
             |received, total| {
-                let snapshot = tracker_in_job
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .update(received as u64, total as u64);
-                send_transfer_progress(&progress_in_job, operation_id, snapshot);
+                let snapshot = tracker.borrow_mut().update(received, total);
+                send_transfer_progress(&on_progress, operation_id, snapshot);
             },
-            || cancelled_in_job.load(Ordering::Acquire),
-        )
-    })
-    .await?;
-    if cancelled.load(Ordering::Acquire) {
-        return Err(FlipperError::TransferCancelled);
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let _operation = operation;
-        write_atomic(&PathBuf::from(local_path), &data, operation_id)?;
-        let total = data.len() as u64;
-        let snapshot = tracker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .finish(total, total);
+            || cancelled.load(Ordering::Acquire),
+        )?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(FlipperError::TransferCancelled);
+        }
+        match operation.begin_commit() {
+            CommitOutcome::Started => {}
+            CommitOutcome::Cancelled => return Err(FlipperError::TransferCancelled),
+            CommitOutcome::Stale => {
+                return Err(FlipperError::Internal(
+                    "download operation is no longer active".into(),
+                ))
+            }
+        }
+        temporary.commit(&target)?;
+        let snapshot = tracker.borrow_mut().finish(summary.bytes, summary.bytes);
         send_transfer_progress(&on_progress, operation_id, snapshot);
         Ok(())
     })
     .await
-    .map_err(|error| FlipperError::Internal(error.to_string()))?
 }
 
 /// Read a local filesystem path and upload it directly to the Flipper without
@@ -329,27 +380,54 @@ pub async fn storage_write_from_local(
     );
 
     validate_path(&path)?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || std::fs::read(local_path))
-        .await
-        .map_err(|error| FlipperError::Internal(error.to_string()))??;
+    let (mut source, total_bytes) = tauri::async_runtime::spawn_blocking(move || {
+        let source = File::open(local_path).map_err(|source| FlipperError::LocalIo {
+            action: "opening an upload source",
+            source,
+        })?;
+        let total = source
+            .metadata()
+            .map_err(|source| FlipperError::LocalIo {
+                action: "reading upload source metadata",
+                source,
+            })?
+            .len();
+        Ok::<_, FlipperError>((source, total))
+    })
+    .await
+    .map_err(|error| FlipperError::Internal(error.to_string()))??;
     with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let _operation = operation;
-        let result = storage::storage_write(
+        let operation = operation;
+        let summary = storage::storage_write_from_reader(
             client,
             &path,
-            &bytes,
+            &mut source,
+            total_bytes,
             |sent, total| {
-                let snapshot = tracker.borrow_mut().update(sent as u64, total as u64);
+                let snapshot = tracker.borrow_mut().update(sent, total);
                 send_transfer_progress(&on_progress, operation_id, snapshot);
             },
             || cancelled.load(Ordering::Acquire),
-        );
-        if result.is_ok() {
-            let total = bytes.len() as u64;
-            let snapshot = tracker.borrow_mut().finish(total, total);
-            send_transfer_progress(&on_progress, operation_id, snapshot);
+            || match operation.begin_commit() {
+                CommitOutcome::Started => Ok(()),
+                CommitOutcome::Cancelled => Err(FlipperError::TransferCancelled),
+                CommitOutcome::Stale => Err(FlipperError::Internal(
+                    "upload operation is no longer active".into(),
+                )),
+            },
+        )?;
+        let remote_md5 = storage::storage_md5sum(client, &path)?;
+        if !summary.md5.eq_ignore_ascii_case(&remote_md5) {
+            storage::storage_delete(client, &path, false)?;
+            return Err(FlipperError::IntegrityMismatch {
+                algorithm: "md5",
+                expected: summary.md5,
+                actual: remote_md5,
+            });
         }
-        result
+        let snapshot = tracker.borrow_mut().finish(summary.bytes, total_bytes);
+        send_transfer_progress(&on_progress, operation_id, snapshot);
+        Ok(())
     })
     .await
 }
@@ -513,12 +591,7 @@ pub async fn storage_delete_many(
         let _lifecycle = lifecycle.lock().await;
         if retire_connection_owner(&owner, &handle) {
             let _ = handle.shutdown().await;
-            if let Some(cancel) = state
-                .ble_cancel_tx
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
+            if let Some(cancel) = recover_lock(&state.ble_cancel_tx, "ble-cancel-slot").take() {
                 let _ = cancel.send(());
             }
             let _ = app.emit("flipper-disconnected", reason);
@@ -635,7 +708,10 @@ fn download_dir_recursive(
     if (context.cancelled)() {
         return Err(FlipperError::TransferCancelled);
     }
-    std::fs::create_dir_all(local_dir)?;
+    std::fs::create_dir_all(local_dir).map_err(|source| FlipperError::LocalIo {
+        action: "creating a recursive download directory",
+        source,
+    })?;
     let entries = storage::storage_list(client, remote_dir)?;
     for e in entries {
         if (context.cancelled)() {
@@ -648,18 +724,24 @@ fn download_dir_recursive(
             download_dir_recursive(client, &remote_sub, &local_sub, bytes_done, context)?;
         } else {
             let start = *bytes_done;
-            let file_size = e.size as u64;
-            let data = storage::storage_read(
+            let expected_md5 = storage::storage_md5sum(client, &remote_sub)?;
+            let mut temporary = OwnedTempFile::allocate(&local_sub, context.operation_id)?;
+            let summary = storage::storage_read_to_writer(
                 client,
                 &remote_sub,
+                temporary.writer()?,
+                Some(&expected_md5),
                 |received, _| {
-                    let cumulative = start.saturating_add(received as u64);
+                    let cumulative = start.saturating_add(received);
                     (context.on_progress)(cumulative.min(context.total_bytes), context.total_bytes);
                 },
                 context.cancelled,
             )?;
-            write_atomic(&local_sub, &data, context.operation_id)?;
-            *bytes_done = bytes_done.saturating_add(file_size);
+            if (context.cancelled)() {
+                return Err(FlipperError::TransferCancelled);
+            }
+            temporary.commit(&local_sub)?;
+            *bytes_done = bytes_done.saturating_add(summary.bytes);
             (context.on_progress)(*bytes_done, context.total_bytes);
         }
     }
@@ -875,9 +957,28 @@ mod tests {
     }
 
     #[test]
+    fn library_cache_replaces_only_the_unified_file_and_cleans_failed_writes() {
+        let dir = test_dir("cache");
+        let cache = dir.join("library-cache-v2.json");
+        let legacy = dir.join("apps-cache.json");
+        std::fs::write(&legacy, "legacy").unwrap();
+        replace_library_cache(&dir, "first").unwrap();
+        replace_library_cache(&dir, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "second");
+        std::fs::remove_file(&cache).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        assert!(replace_library_cache(&dir, "blocked").is_err());
+        assert!(cache.is_dir());
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), "legacy");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn temp_owner_cleans_failure_but_preserves_committed_target() {
         let dir = test_dir("temp-ownership");
         let target = dir.join("download.bin");
+        std::fs::write(&target, b"original").unwrap();
 
         let abandoned_path = {
             let mut abandoned = OwnedTempFile::allocate(&target, 51).unwrap();
@@ -885,10 +986,29 @@ mod tests {
             abandoned.path().to_path_buf()
         };
         assert!(!abandoned_path.exists());
-        assert!(!target.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
 
-        write_atomic(&target, b"complete", 52).unwrap();
+        let mut completed = OwnedTempFile::allocate(&target, 52).unwrap();
+        let completed_path = completed.path().to_path_buf();
+        completed.write_all(b"complete").unwrap();
+        completed.commit(&target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"complete");
+        assert!(!completed_path.exists());
+
+        let blocked_target = dir.join("occupied-directory");
+        std::fs::create_dir(&blocked_target).unwrap();
+        let mut failed_commit = OwnedTempFile::allocate(&blocked_target, 53).unwrap();
+        let failed_path = failed_commit.path().to_path_buf();
+        failed_commit
+            .write_all(b"must not replace a directory")
+            .unwrap();
+        assert!(matches!(
+            failed_commit.commit(&blocked_target),
+            Err(FlipperError::LocalIo { .. })
+        ));
+        assert!(blocked_target.is_dir());
+        assert!(!failed_path.exists());
+
         let leftovers = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(std::result::Result::ok)

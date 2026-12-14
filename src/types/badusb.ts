@@ -9,6 +9,7 @@ export interface BadUsbEntry {
   size: number;
   /** File modification time (epoch seconds) from the last scan. */
   mtime: number | null;
+  md5?: string | null;
 }
 
 export interface BadUsbScanProgress {

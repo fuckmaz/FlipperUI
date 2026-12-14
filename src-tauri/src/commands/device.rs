@@ -17,6 +17,7 @@ use crate::flipper::session;
 use crate::flipper::transport::TransportKind;
 use crate::pb_system;
 use crate::state::{AppState, BleSessionCompletion, CliOutputGate};
+use crate::sync::recover_lock;
 
 #[derive(Serialize, Deserialize)]
 pub struct PortInfo {
@@ -40,7 +41,7 @@ pub struct DeviceInfo {
     pub capabilities: DeviceCapabilities,
 }
 
-fn device_info_from_handshake(
+pub(crate) fn device_info_from_handshake(
     port: String,
     info_map: &HashMap<String, String>,
     transport: TransportKind,
@@ -123,21 +124,16 @@ async fn shutdown_live_owner(
     output_gate: &Arc<std::sync::Mutex<CliOutputGate>>,
 ) {
     let handle = {
-        let mut gate = output_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut gate = recover_lock(output_gate, "cli-output-gate");
         gate.invalidate();
-        owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+        recover_lock(owner, "connection-owner").take()
     };
     if let Some(handle) = handle {
         let _ = handle.shutdown().await;
     }
 }
 
-fn monitor_connection_owner(
+pub(crate) fn monitor_connection_owner(
     handle: ConnectionHandle,
     owner: Arc<std::sync::Mutex<Option<ConnectionHandle>>>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -150,10 +146,7 @@ fn monitor_connection_owner(
         let fatal_owner = retire_connection_owner(&owner, &handle);
         if fatal_owner {
             if handle.transport_kind() == TransportKind::Ble {
-                let cancel = ble_cancel_tx
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
+                let cancel = recover_lock(&ble_cancel_tx, "ble-cancel-slot").take();
                 if let Some(cancel) = cancel {
                     let _ = cancel.send(());
                 }
@@ -180,16 +173,8 @@ async fn shutdown_ble_session(state: &AppState) {
     // Invalidate before cancellation so a completed old task can never acquire
     // lifecycle later and mutate a replacement connection.
     next_ble_session(&state.ble_session_generation);
-    let cancel = state
-        .ble_cancel_tx
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    let completion = state
-        .ble_session_completion
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+    let cancel = recover_lock(&state.ble_cancel_tx, "ble-cancel-slot").take();
+    let completion = recover_lock(&state.ble_session_completion, "ble-session-completion").take();
     if let Some(cancel) = cancel {
         let _ = cancel.send(());
     }
@@ -304,10 +289,7 @@ pub async fn connect(
 
     let owner =
         ConnectionHandle::spawn(client).map_err(crate::commands::client::map_actor_error)?;
-    *state
-        .connection_owner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owner.clone());
+    *recover_lock(&state.connection_owner, "connection-owner") = Some(owner.clone());
     monitor_connection_owner(
         owner,
         Arc::clone(&state.connection_owner),
@@ -412,16 +394,9 @@ pub async fn connect_ble_device(
             return Err(crate::commands::client::map_actor_error(error));
         }
     };
-    *state
-        .connection_owner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owner.clone());
-    *ble_cancel_tx
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cancel);
-    *ble_session_completion
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(BleSessionCompletion {
+    *recover_lock(&state.connection_owner, "connection-owner") = Some(owner.clone());
+    *recover_lock(&ble_cancel_tx, "ble-cancel-slot") = Some(cancel);
+    *recover_lock(&ble_session_completion, "ble-session-completion") = Some(BleSessionCompletion {
         id: session_id,
         completed,
     });

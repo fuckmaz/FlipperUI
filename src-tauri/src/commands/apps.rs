@@ -1,15 +1,14 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::Engine;
 use tauri::{ipc::Channel, State};
 
 use crate::commands::client::with_connection;
-use crate::commands::library_scan::ScanProgressEvent;
+use crate::commands::library_scan::{run_library_scan, ScanProgressEvent};
 use crate::commands::path::{validate_path, DevicePath};
 use crate::error::{FlipperError, Result};
 use crate::flipper::apps::{self, AppEntry};
-use crate::flipper::{fap_icon, storage};
+use crate::flipper::{fap_icon, library_walk, storage};
 use crate::operation::{require_cancelled, OperationName};
 use crate::state::AppState;
 
@@ -33,48 +32,23 @@ pub async fn apps_scan(
         total: 0,
         current_path: initial_path,
     });
-    let roots = roots
-        .into_iter()
-        .map(DevicePath::into_string)
-        .collect::<Vec<_>>();
-    let excluded_dirs = excluded_dirs
-        .into_iter()
-        .map(DevicePath::into_string)
-        .collect::<Vec<_>>();
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let _operation = operation;
-        for r in &roots {
-            validate_path(r)?;
-        }
-
-        let cached_map: HashMap<String, AppEntry> = cached
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| {
-                let path = DevicePath::try_from(entry.path.as_str())?.into_string();
-                DevicePath::try_from(entry.root.as_str())?;
-                Ok((path, entry))
-            })
-            .collect::<Result<_>>()?;
-
-        let mut on_progress = |scanned: u32, total: u32, current: &str| {
-            let _ = on_progress.send(ScanProgressEvent {
-                operation_id,
-                scanned,
-                total,
-                current_path: current.to_string(),
-            });
-        };
-
-        apps::scan_library(
-            client,
-            &roots,
-            &excluded_dirs,
-            &cached_map,
-            &cancelled,
-            &mut on_progress,
-        )
-    })
+    for entry in cached.as_deref().unwrap_or_default() {
+        DevicePath::try_from(entry.root.as_str())?;
+    }
+    let _operation = operation;
+    run_library_scan(
+        Arc::clone(&state.connection_owner),
+        cancelled,
+        operation_id,
+        on_progress,
+        roots,
+        excluded_dirs,
+        true,
+        cached,
+        |entry| &entry.path,
+        |file| library_walk::has_extension_ci(&file.path, ".fap"),
+        apps::scan_index_batch,
+    )
     .await
 }
 

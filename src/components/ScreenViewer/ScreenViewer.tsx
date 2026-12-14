@@ -3,9 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
-import { Monitor, ZoomIn, ZoomOut, Camera, Circle, Square, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Check, Undo2, Maximize, Minimize } from "lucide-react";
+import { Monitor, ZoomIn, ZoomOut, Camera, Circle, Square, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Check, Undo2, Maximize, Minimize, LockOpen } from "lucide-react";
 import { GIFEncoder, applyPalette } from "gifenc";
-import { screenStreamStart, screenStreamStop, sendInputEvent } from "../../lib/tauri";
+import { screenStreamStart, screenStreamStop, screenUnlock, sendInputEvent } from "../../lib/tauri";
+import { commandErrorMessage } from "../../lib/commandError";
 import { base64ToUint8Array } from "../../lib/encoding";
 import { loadSettings, subscribeSettings, type AppSettings } from "../../lib/settings";
 import { Spinner } from "../ui/Spinner";
@@ -105,6 +106,29 @@ export function ScreenViewer() {
   const [scaleIndex, setScaleIndex] = useState(DEFAULT_SCALE_INDEX);
   const scale = SCALES[scaleIndex];
   const [error, setError] = useState<string | null>(null);
+  const [unlockState, setUnlockState] = useState<"idle" | "pending" | "sent">("idle");
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+
+  const requestUnlock = async () => {
+    if (!connected || unlockState !== "idle") return;
+    setUnlockState("pending");
+    setUnlockError(null);
+    try {
+      await screenUnlock();
+      // The acknowledgement confirms receipt. The streamed display shows
+      // whether the firmware actually unlocked the desktop.
+      setUnlockState("sent");
+    } catch (err) {
+      setUnlockState("idle");
+      setUnlockError(commandErrorMessage(err, "screen_unlock"));
+    }
+  };
+
+  useEffect(() => {
+    if (unlockState !== "sent") return;
+    const timer = window.setTimeout(() => setUnlockState("idle"), 1800);
+    return () => window.clearTimeout(timer);
+  }, [unlockState]);
   const [isRecording, setIsRecording] = useState(false);
   const [recordElapsed, setRecordElapsed] = useState(0);
   const [fullscreenScreenSize, setFullscreenScreenSize] = useState<{
@@ -326,6 +350,10 @@ export function ScreenViewer() {
           }
         });
 
+        if (!mounted) {
+          unlisten();
+          return;
+        }
         await screenStreamStart();
         if (mounted) setConnected(true);
       } catch (err) {
@@ -343,9 +371,7 @@ export function ScreenViewer() {
       // release events are appended to the same promise chain, so teardown
       // cannot overtake them and leave a key held on the device.
       inputController.cancelAll();
-      void inputChainRef.current.finally(() => {
-        screenStreamStop().catch(() => {});
-      });
+      void screenStreamStop(inputChainRef.current).catch(() => {});
       setConnected(false);
     };
   }, [inputController]);
@@ -372,6 +398,7 @@ export function ScreenViewer() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTextTarget(e.target)) return;
+      if (e.key === "Enter" && e.target instanceof HTMLButtonElement) return;
       const fkey = keyMap[e.key];
       if (fkey === undefined) return;
       e.preventDefault();
@@ -498,6 +525,20 @@ export function ScreenViewer() {
           {/* Divider */}
           <div className="w-px h-5 bg-border-subtle mx-0.5" />
 
+          <button
+            type="button"
+            onClick={requestUnlock}
+            disabled={!connected || unlockState !== "idle"}
+            aria-label="Unlock Flipper"
+            title="Ask the Flipper to unlock its screen"
+            className="flex items-center justify-center gap-1.5 min-w-20 px-2.5 py-1 rounded-full text-[11px] font-medium border border-border-subtle bg-surface/60 text-secondary hover:border-accent/40 hover:text-accent disabled:cursor-default disabled:opacity-60"
+          >
+            {unlockState === "pending" ? <Spinner size={12} /> : unlockState === "sent" ? <Check size={12} /> : <LockOpen size={12} />}
+            <span aria-live="polite">
+              {unlockState === "pending" ? "Sending…" : unlockState === "sent" ? "Sent" : "Unlock"}
+            </span>
+          </button>
+
           {/* Prominent GIF record button */}
           <button
             onClick={isRecording ? stopRecording : startRecording}
@@ -524,6 +565,13 @@ export function ScreenViewer() {
           </button>
         </div>
       </div>
+
+      {unlockError && (
+        <div role="alert" className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-danger bg-danger/10">
+          <span>Couldn’t unlock the Flipper. {unlockError}</span>
+          <button type="button" className="underline" onClick={() => setUnlockError(null)}>Dismiss</button>
+        </div>
+      )}
 
       {/* Canvas */}
       <div

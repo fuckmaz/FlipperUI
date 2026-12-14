@@ -25,7 +25,7 @@ import { applyAccentColor } from "./lib/theme";
 import { syncClockOnConnectIfEnabled } from "./lib/clockSync";
 import { notify } from "./lib/notify";
 import { usePreloadLibraries } from "./hooks/usePreloadLibraries";
-import flipperOutlineUrl from "./assets/flipper-outline.svg";
+import flipperOutlineUrl from "./assets/flipper-logo.svg";
 import { ErrorBanner } from "./components/ui/ErrorBanner";
 import { AppUpdateNotice } from "./components/AppUpdate/AppUpdateNotice";
 import { resolveFeatureAvailability } from "./lib/capabilities";

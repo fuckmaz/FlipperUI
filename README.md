@@ -77,7 +77,7 @@ xattr -d com.apple.quarantine FlipperUI.app
 
 Install the prerequisites:
 
-- **Node.js 18+** with `npm`
+- **Node.js 22.12+** with `npm` (Vite also supports Node.js 20.19.x and later 20.x releases)
 - **Rust stable** through `rustup`
 - **Tauri v2 system dependencies** for your OS: [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
 

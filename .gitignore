@@ -56,3 +56,5 @@ Thumbs.db
 .agents/
 CLAUDE.md
 AGENTS.md
+OPTIMIZATION_ROADMAP.md
+design_handoff_gpio_redesign/

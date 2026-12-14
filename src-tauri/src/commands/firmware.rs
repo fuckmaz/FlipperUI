@@ -8,19 +8,68 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{ipc::Channel, State};
+use tauri::{ipc::Channel, AppHandle, State};
 
 use crate::commands::client::{connection_handle, execute_connection, retire_connection_owner};
+use crate::commands::device::{
+    device_info_from_handshake, list_ports, monitor_connection_owner, DeviceInfo,
+};
 use crate::error::{FlipperError, Result};
+use crate::flipper::capabilities::normalize_device_handshake;
 use crate::flipper::client::FlipperClient;
+use crate::flipper::connection_actor::ConnectionHandle;
 use crate::flipper::firmware;
+use crate::flipper::transport::TransportKind;
 use crate::flipper::{session, storage};
 use crate::operation::{CancelOutcome, CommitOutcome, OperationName, OperationRegistry};
 use crate::state::AppState;
+use crate::sync::recover_lock;
+
+const FIRMWARE_RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+const FIRMWARE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const FIRMWARE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const RESOURCE_MANIFEST_PATH: &str = "/ext/Manifest";
+const MAX_RESOURCE_MANIFEST_BYTES: usize = 512 * 1024;
+
+struct BoundedBytes {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedBytes {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedBytes {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buffer.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "resource manifest exceeds verification limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Static descriptor of a firmware source, surfaced to the source picker.
 #[derive(Serialize)]
@@ -238,6 +287,283 @@ fn update_code_message(code: i32) -> String {
     format!("Flipper rejected the update: {detail} (code {code})")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FirmwareVerificationExpectation {
+    hardware_uid: String,
+    firmware_version: String,
+    resource_timestamp: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InstalledFirmwareState {
+    hardware_uid: String,
+    firmware_version: String,
+    resource_timestamp: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconnectSchedule {
+    deadline: Instant,
+    next_backoff: Duration,
+}
+
+impl ReconnectSchedule {
+    fn new(now: Instant, timeout: Duration) -> Self {
+        Self {
+            deadline: now + timeout,
+            next_backoff: FIRMWARE_RECONNECT_INITIAL_BACKOFF,
+        }
+    }
+
+    fn retry_after(&mut self, now: Instant) -> Option<Duration> {
+        let remaining = self.deadline.checked_duration_since(now)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let delay = self.next_backoff.min(remaining);
+        self.next_backoff = self
+            .next_backoff
+            .saturating_mul(2)
+            .min(FIRMWARE_RECONNECT_MAX_BACKOFF);
+        Some(delay)
+    }
+}
+
+fn parse_resource_manifest_timestamp(bytes: &[u8]) -> Result<u64> {
+    if bytes.len() > MAX_RESOURCE_MANIFEST_BYTES {
+        return Err(FlipperError::Internal(format!(
+            "installed resource manifest exceeds {MAX_RESOURCE_MANIFEST_BYTES} bytes"
+        )));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| FlipperError::Internal("installed resource manifest is not UTF-8".into()))?;
+    let mut timestamp = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        if key.trim() == "T" {
+            if timestamp.is_some() {
+                return Err(FlipperError::Internal(
+                    "installed resource manifest contains duplicate timestamps".into(),
+                ));
+            }
+            let parsed = value.trim().parse::<u64>().map_err(|_| {
+                FlipperError::Internal(
+                    "installed resource manifest has an invalid timestamp".into(),
+                )
+            })?;
+            if parsed == 0 {
+                return Err(FlipperError::Internal(
+                    "installed resource manifest timestamp is zero".into(),
+                ));
+            }
+            timestamp = Some(parsed);
+        }
+    }
+    timestamp.ok_or_else(|| {
+        FlipperError::Internal("installed resource manifest has no timestamp".into())
+    })
+}
+
+fn verify_installed_firmware(
+    expected: &FirmwareVerificationExpectation,
+    installed: &InstalledFirmwareState,
+) -> Result<()> {
+    if installed.hardware_uid != expected.hardware_uid {
+        return Err(FlipperError::Internal(format!(
+            "reconnected device UID mismatch (expected {}, got {})",
+            expected.hardware_uid, installed.hardware_uid
+        )));
+    }
+    if installed.firmware_version.trim() != expected.firmware_version.trim() {
+        return Err(FlipperError::Internal(format!(
+            "installed firmware version mismatch (expected {}, got {})",
+            expected.firmware_version, installed.firmware_version
+        )));
+    }
+    if let Some(timestamp) = expected.resource_timestamp {
+        if installed.resource_timestamp != timestamp {
+            return Err(FlipperError::Internal(format!(
+                "installed resources mismatch (expected timestamp {timestamp}, got {})",
+                installed.resource_timestamp
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_target_version(
+    catalog_version: Option<String>,
+    bundle_version: &str,
+) -> Result<String> {
+    let bundle_version = bundle_version.trim();
+    if let Some(catalog_version) = catalog_version {
+        if bundle_version != catalog_version.trim() {
+            return Err(FlipperError::Internal(format!(
+                "firmware bundle version mismatch (catalog {catalog_version}, bundle {bundle_version})"
+            )));
+        }
+    }
+    Ok(bundle_version.to_string())
+}
+
+enum ReconnectProbe {
+    Ready {
+        info: Box<DeviceInfo>,
+        client: Box<FlipperClient>,
+    },
+    Retry(String),
+    Rejected(FlipperError),
+}
+
+fn probe_reconnected_device(expected: &FirmwareVerificationExpectation) -> ReconnectProbe {
+    let ports = match list_ports() {
+        Ok(ports) => ports,
+        Err(error) => return ReconnectProbe::Retry(error.to_string()),
+    };
+    let mut last_error = "waiting for the Flipper USB port".to_string();
+    for port in ports.into_iter().filter(|port| port.is_flipper) {
+        let mut client = match session::open_session(&port.name) {
+            Ok(client) => client,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        let info_map = match session::get_device_info(&mut client) {
+            Ok(info) => info,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        let info =
+            match device_info_from_handshake(port.name.clone(), &info_map, TransportKind::Serial) {
+                Ok(info) => info,
+                Err(error) => return ReconnectProbe::Rejected(error),
+            };
+        if info.hardware_uid.as_deref() != Some(expected.hardware_uid.as_str()) {
+            last_error = format!("ignoring a different Flipper on {}", port.name);
+            continue;
+        }
+        let manifest_size = match storage::storage_stat(&mut client, RESOURCE_MANIFEST_PATH) {
+            Ok(file) => file.size as usize,
+            Err(error) => {
+                last_error = format!("device returned before resources were readable: {error}");
+                continue;
+            }
+        };
+        if manifest_size > MAX_RESOURCE_MANIFEST_BYTES {
+            return ReconnectProbe::Rejected(FlipperError::Internal(format!(
+                "installed resource manifest exceeds {MAX_RESOURCE_MANIFEST_BYTES} bytes"
+            )));
+        }
+        let mut manifest = BoundedBytes::new(MAX_RESOURCE_MANIFEST_BYTES);
+        let manifest_result = storage::storage_read_to_writer(
+            &mut client,
+            RESOURCE_MANIFEST_PATH,
+            &mut manifest,
+            None,
+            |_done, _total| {},
+            || false,
+        );
+        if manifest.exceeded {
+            return ReconnectProbe::Rejected(FlipperError::Internal(format!(
+                "installed resource manifest exceeds {MAX_RESOURCE_MANIFEST_BYTES} bytes"
+            )));
+        }
+        if let Err(error) = manifest_result {
+            last_error = format!("device returned before resources were readable: {error}");
+            continue;
+        }
+        let resource_timestamp = match parse_resource_manifest_timestamp(&manifest.bytes) {
+            Ok(timestamp) => timestamp,
+            Err(error) => return ReconnectProbe::Rejected(error),
+        };
+        let installed = InstalledFirmwareState {
+            hardware_uid: info.hardware_uid.clone().unwrap_or_default(),
+            firmware_version: info.firmware_version.clone().unwrap_or_default(),
+            resource_timestamp,
+        };
+        if let Err(error) = verify_installed_firmware(expected, &installed) {
+            return ReconnectProbe::Rejected(error);
+        }
+        return ReconnectProbe::Ready {
+            info: Box::new(info),
+            client: Box::new(client),
+        };
+    }
+    ReconnectProbe::Retry(last_error)
+}
+
+async fn reconnect_and_verify(
+    expected: FirmwareVerificationExpectation,
+    state: &AppState,
+    app: AppHandle,
+    on_progress: &Channel<FlashProgress>,
+    operation_id: u64,
+) -> Result<DeviceInfo> {
+    let mut schedule = ReconnectSchedule::new(Instant::now(), FIRMWARE_RECONNECT_TIMEOUT);
+    loop {
+        let probe_expected = expected.clone();
+        let probe =
+            tauri::async_runtime::spawn_blocking(move || probe_reconnected_device(&probe_expected))
+                .await
+                .map_err(|error| FlipperError::Internal(error.to_string()))?;
+        match probe {
+            ReconnectProbe::Ready { info, client } => {
+                let owner = ConnectionHandle::spawn(*client)
+                    .map_err(crate::commands::client::map_actor_error)?;
+                let lifecycle = Arc::clone(&state.connection_lifecycle);
+                let lifecycle_guard = lifecycle.lock().await;
+                let installed_owner = {
+                    let mut slot = recover_lock(&state.connection_owner, "connection-owner");
+                    if slot.is_some() {
+                        false
+                    } else {
+                        *slot = Some(owner.clone());
+                        true
+                    }
+                };
+                if !installed_owner {
+                    drop(lifecycle_guard);
+                    let _ = owner.shutdown().await;
+                    return Err(FlipperError::ConnectionBusy);
+                }
+                monitor_connection_owner(
+                    owner,
+                    Arc::clone(&state.connection_owner),
+                    Arc::clone(&state.connection_lifecycle),
+                    Arc::clone(&state.ble_cancel_tx),
+                    app,
+                );
+                return Ok(*info);
+            }
+            ReconnectProbe::Rejected(error) => return Err(error),
+            ReconnectProbe::Retry(reason) => {
+                let Some(delay) = schedule.retry_after(Instant::now()) else {
+                    return Err(FlipperError::ConnectionTimeout {
+                        message: format!(
+                            "firmware updater did not reconnect a verified device: {reason}"
+                        ),
+                        command_id: None,
+                    });
+                };
+                emit(
+                    on_progress,
+                    operation_id,
+                    "reconnect",
+                    "info",
+                    format!("Waiting for updated device: {reason}"),
+                    None,
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 /// Ensure every ancestor directory of `rel_path` exists under `base`, recording
 /// what we've made so repeated prefixes aren't re-created. Flat bundles (the
 /// common case) hit this zero times.
@@ -288,13 +614,14 @@ pub async fn firmware_fetch_directory(provider_id: String) -> Result<firmware::F
 }
 
 /// Run the full self-update pipeline. Emits `firmware-flash-progress` events
-/// throughout; the device disconnects once it reboots into its own updater, so
-/// a successful run ends on the `done` stage with the client dropped.
+/// throughout. Success is reported only after the same device reconnects and
+/// its installed firmware and resource manifest pass post-install verification.
 #[tauri::command]
 pub async fn firmware_flash(
     source: FlashSource,
     options: FlashOptions,
     state: State<'_, AppState>,
+    app: AppHandle,
     on_progress: Channel<FlashProgress>,
 ) -> Result<()> {
     let owner = Arc::clone(&state.connection_owner);
@@ -302,6 +629,7 @@ pub async fn firmware_flash(
     let operation = operations.begin(OperationName::Firmware)?;
     let operation_id = operation.id();
     let cancelled = operation.cancel_token();
+    let _operation = operation;
     emit(
         &on_progress,
         operation_id,
@@ -313,14 +641,22 @@ pub async fn firmware_flash(
     let committed = Arc::new(AtomicBool::new(false));
     let committed_in_job = Arc::clone(&committed);
     let handle = connection_handle(&owner)?;
+    let progress_for_job = on_progress.clone();
 
     let result = execute_connection(&handle, move |client| {
-        let _operation = operation;
+        let on_progress = progress_for_job;
         let is_cancelled = || cancelled.load(Ordering::Acquire);
         ensure_not_cancelled(&is_cancelled)?;
+        let baseline_info = session::get_device_info(client)?;
+        let baseline = normalize_device_handshake(&baseline_info, client.kind())?;
 
         // ── 1. Acquire the bundle bytes ────────────────────────────────────
-        let (bytes, expected_sha256): (Vec<u8>, Option<String>) = match source {
+        let (
+            bytes,
+            expected_sha256,
+            expected_firmware_version,
+            expected_resource_timestamp,
+        ): (Vec<u8>, Option<String>, Option<String>, Option<u64>) = match source {
             FlashSource::Local { local_path } => {
                 emit(
                     &on_progress,
@@ -343,7 +679,7 @@ pub async fn firmware_flash(
                     ),
                     Some(100),
                 );
-                (data, None)
+                (data, None, None, None)
             }
             FlashSource::Remote {
                 provider_id,
@@ -407,7 +743,12 @@ pub async fn firmware_flash(
                     format!("Downloaded {}", human_size(data.len() as u64)),
                     Some(100),
                 );
-                (data, Some(resolved.sha256))
+                (
+                    data,
+                    Some(resolved.sha256),
+                    Some(version),
+                    Some(timestamp),
+                )
             }
         };
 
@@ -471,8 +812,15 @@ pub async fn firmware_flash(
             None,
         );
         let bundle = firmware::unpack_update_archive(&bytes)?;
+        let expected_firmware_version =
+            reconcile_target_version(expected_firmware_version, &bundle.firmware_version)?;
         let dir = format!("/ext/update/{}", bundle.top_dir);
         let manifest_path = format!("{dir}/{}", bundle.manifest_rel);
+        let verification = FirmwareVerificationExpectation {
+            hardware_uid: baseline.hardware_uid,
+            firmware_version: expected_firmware_version,
+            resource_timestamp: expected_resource_timestamp,
+        };
         let total = bundle.total_bytes();
         emit(
             &on_progress,
@@ -631,15 +979,7 @@ pub async fn firmware_flash(
         })();
         device_result?;
 
-        emit(
-            &on_progress,
-            operation_id,
-            "done",
-            "ok",
-            "Updater started — follow progress on the device screen; installation is not yet verified",
-            Some(100),
-        );
-        Ok(())
+        Ok(verification)
     })
     .await;
 
@@ -651,17 +991,42 @@ pub async fn firmware_flash(
         let _lifecycle = lifecycle.lock().await;
         if retire_connection_owner(&owner, &handle) {
             let _ = handle.shutdown().await;
-            if let Some(cancel) = state
-                .ble_cancel_tx
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
+            if let Some(cancel) = recover_lock(&state.ble_cancel_tx, "ble-cancel-slot").take() {
                 let _ = cancel.send(());
             }
         }
     }
-    result
+    let verification = result?;
+    emit(
+        &on_progress,
+        operation_id,
+        "reconnect",
+        "info",
+        "Updater started — waiting for the device to return…",
+        None,
+    );
+    let installed =
+        reconnect_and_verify(verification, &state, app, &on_progress, operation_id).await?;
+    emit(
+        &on_progress,
+        operation_id,
+        "verify-install",
+        "ok",
+        format!(
+            "Installed firmware {} and resources verified",
+            installed.firmware_version.as_deref().unwrap_or("unknown")
+        ),
+        None,
+    );
+    emit(
+        &on_progress,
+        operation_id,
+        "done",
+        "ok",
+        "Firmware update completed and the device reconnected",
+        Some(100),
+    );
+    Ok(())
 }
 
 fn short_name(path: &str) -> String {
@@ -671,14 +1036,18 @@ fn short_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::io::Write as _;
     use std::time::Duration;
 
     use crate::flipper::client::FlipperClient;
     use crate::flipper::transport::{Transport, TransportKind};
 
     use super::{
-        ensure_not_cancelled, ignore_not_exist, is_fatal_device_error, reboot_into_updater,
-        FlashOptions, FlashSource,
+        ensure_not_cancelled, ignore_not_exist, is_fatal_device_error,
+        parse_resource_manifest_timestamp, reboot_into_updater, reconcile_target_version,
+        verify_installed_firmware, FirmwareVerificationExpectation, FlashOptions, FlashSource,
+        InstalledFirmwareState, ReconnectSchedule, FIRMWARE_RECONNECT_MAX_BACKOFF,
+        MAX_RESOURCE_MANIFEST_BYTES,
     };
     use crate::error::FlipperError;
 
@@ -775,6 +1144,107 @@ mod tests {
             ensure_not_cancelled(&|| true),
             Err(FlipperError::TransferCancelled)
         ));
+    }
+
+    #[test]
+    fn resource_manifest_requires_one_nonzero_timestamp() {
+        assert_eq!(
+            parse_resource_manifest_timestamp(b"V:0\nT:1765000000\nD:resource-pack\n")
+                .expect("valid resource manifest"),
+            1_765_000_000
+        );
+
+        for invalid in [
+            b"V:0\nD:resource-pack\n".as_slice(),
+            b"V:0\nT:0\n".as_slice(),
+            b"V:0\nT:not-a-number\n".as_slice(),
+            b"V:0\nT:1\nT:2\n".as_slice(),
+            &[0xff, 0xfe],
+        ] {
+            assert!(parse_resource_manifest_timestamp(invalid).is_err());
+        }
+        assert!(
+            parse_resource_manifest_timestamp(&vec![b'x'; MAX_RESOURCE_MANIFEST_BYTES + 1])
+                .is_err()
+        );
+
+        let mut bounded = super::BoundedBytes::new(4);
+        bounded.write_all(b"1234").unwrap();
+        assert!(bounded.write_all(b"5").is_err());
+        assert!(bounded.exceeded);
+    }
+
+    #[test]
+    fn remote_install_verification_requires_exact_identity_and_payload() {
+        let expected = FirmwareVerificationExpectation {
+            hardware_uid: "uid-123".into(),
+            firmware_version: "1.4.3".into(),
+            resource_timestamp: Some(1_765_000_000),
+        };
+        let installed = InstalledFirmwareState {
+            hardware_uid: "uid-123".into(),
+            firmware_version: "1.4.3".into(),
+            resource_timestamp: 1_765_000_000,
+        };
+        assert!(verify_installed_firmware(&expected, &installed).is_ok());
+
+        let mut mismatch = installed;
+        mismatch.hardware_uid = "uid-456".into();
+        assert!(verify_installed_firmware(&expected, &mismatch).is_err());
+        mismatch.hardware_uid = "uid-123".into();
+        mismatch.firmware_version = "1.4.2".into();
+        assert!(verify_installed_firmware(&expected, &mismatch).is_err());
+        mismatch.firmware_version = "1.4.3".into();
+        mismatch.resource_timestamp = 1_764_999_999;
+        assert!(verify_installed_firmware(&expected, &mismatch).is_err());
+    }
+
+    #[test]
+    fn local_install_verification_requires_manifest_version_and_same_device() {
+        let expected = FirmwareVerificationExpectation {
+            hardware_uid: "uid-123".into(),
+            firmware_version: "custom-build".into(),
+            resource_timestamp: None,
+        };
+        let installed = InstalledFirmwareState {
+            hardware_uid: "uid-123".into(),
+            firmware_version: "custom-build".into(),
+            resource_timestamp: 42,
+        };
+        assert!(verify_installed_firmware(&expected, &installed).is_ok());
+        assert_eq!(
+            reconcile_target_version(None, " custom-build ").unwrap(),
+            "custom-build"
+        );
+        assert!(reconcile_target_version(Some("catalog-build".into()), "other-build").is_err());
+    }
+
+    #[test]
+    fn reconnect_schedule_is_bounded_and_deterministic() {
+        let start = std::time::Instant::now();
+        let mut schedule = ReconnectSchedule::new(start, Duration::from_secs(5));
+        assert_eq!(
+            schedule.retry_after(start),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            schedule.retry_after(start + Duration::from_millis(250)),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            schedule.retry_after(start + Duration::from_millis(750)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            schedule.retry_after(start + Duration::from_millis(1_750)),
+            Some(FIRMWARE_RECONNECT_MAX_BACKOFF)
+        );
+        assert_eq!(
+            schedule.retry_after(start + Duration::from_millis(4_750)),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(schedule.retry_after(start + Duration::from_secs(5)), None);
+        assert_eq!(schedule.retry_after(start + Duration::from_secs(6)), None);
     }
 
     #[test]

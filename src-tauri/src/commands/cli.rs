@@ -7,6 +7,7 @@ use crate::commands::client::{connection_handle, map_actor_error};
 use crate::error::{FlipperError, Result};
 use crate::flipper::connection_actor::{CliOutputEvent, ConnectionState};
 use crate::state::{AppState, CliOutputGate};
+use crate::sync::recover_lock;
 
 const CLI_DISCONNECTED: &str = "\r\n[serial error — device disconnected]\r\n";
 
@@ -19,7 +20,7 @@ fn emit_cli_disconnect_once(
     gate: &Arc<Mutex<CliOutputGate>>,
     generation: u64,
 ) -> bool {
-    let mut gate = gate.lock().unwrap();
+    let mut gate = recover_lock(gate, "cli-output-gate");
     if !gate.claim_disconnect(generation) {
         return false;
     }
@@ -35,7 +36,7 @@ fn emit_cli_text_if_current(
     generation: u64,
     text: &str,
 ) -> bool {
-    let gate = gate.lock().unwrap();
+    let gate = recover_lock(gate, "cli-output-gate");
     if !gate.is_current(generation) {
         return false;
     }
@@ -60,7 +61,7 @@ pub async fn cli_start(state: State<'_, AppState>, app: AppHandle) -> Result<()>
         )));
     }
 
-    let generation = state.cli_output_gate.lock().unwrap().begin_session();
+    let generation = recover_lock(&state.cli_output_gate, "cli-output-gate").begin_session();
     let output = handle.subscribe_cli_output();
     tauri::async_runtime::spawn(forward_cli_output(
         output,
@@ -71,7 +72,7 @@ pub async fn cli_start(state: State<'_, AppState>, app: AppHandle) -> Result<()>
 
     if let Err(error) = handle.enter_cli().await {
         if handle.state() == ConnectionState::Rpc {
-            state.cli_output_gate.lock().unwrap().invalidate();
+            recover_lock(&state.cli_output_gate, "cli-output-gate").invalidate();
         } else if handle.state() == ConnectionState::Disconnected {
             emit_cli_disconnect_once(&app, &state.cli_output_gate, generation);
         }
@@ -105,14 +106,14 @@ pub async fn cli_interrupt(state: State<'_, AppState>) -> Result<()> {
 pub async fn cli_stop(state: State<'_, AppState>, app: AppHandle) -> Result<()> {
     let lifecycle = Arc::clone(&state.connection_lifecycle);
     let _lifecycle = lifecycle.lock().await;
-    let generation = state.cli_output_gate.lock().unwrap().current_generation();
+    let generation = recover_lock(&state.cli_output_gate, "cli-output-gate").current_generation();
     let Ok(handle) = connection_handle(&state.connection_owner) else {
-        state.cli_output_gate.lock().unwrap().invalidate();
+        recover_lock(&state.cli_output_gate, "cli-output-gate").invalidate();
         return Ok(());
     };
 
     if handle.state() == ConnectionState::Rpc {
-        state.cli_output_gate.lock().unwrap().invalidate();
+        recover_lock(&state.cli_output_gate, "cli-output-gate").invalidate();
         return Ok(());
     }
 
@@ -124,7 +125,7 @@ pub async fn cli_stop(state: State<'_, AppState>, app: AppHandle) -> Result<()> 
         emit_cli_disconnect_once(&app, &state.cli_output_gate, generation);
         return Err(map_actor_error(error));
     }
-    state.cli_output_gate.lock().unwrap().invalidate();
+    recover_lock(&state.cli_output_gate, "cli-output-gate").invalidate();
     Ok(())
 }
 
@@ -161,7 +162,8 @@ async fn forward_cli_output(
                 }
             }
             Err(broadcast::error::RecvError::Closed) => {
-                let current = gate.lock().unwrap().is_current(expected_generation);
+                let current =
+                    recover_lock(&gate, "cli-output-gate").is_current(expected_generation);
                 if classify_cli_terminal(current, false, true)
                     == CliForwardTerminal::UnexpectedClosed
                 {

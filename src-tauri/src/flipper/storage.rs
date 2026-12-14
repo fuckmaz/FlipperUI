@@ -7,6 +7,8 @@ use crate::flipper::transport::TransportKind;
 use crate::pb;
 use crate::pb::main::Content;
 use crate::pb_storage;
+use md5::{Digest, Md5};
+use std::io::{Cursor, Read, Write};
 use std::time::Duration;
 
 const SERIAL_WRITE_CHUNK_SIZE: usize = 8192;
@@ -55,6 +57,25 @@ fn send_single(client: &mut FlipperClient, content: Content) -> Result<pb::Main>
 
 /// List the contents of a directory on the Flipper.
 pub fn storage_list(client: &mut FlipperClient, path: &str) -> Result<Vec<pb_storage::File>> {
+    storage_list_with_limit(client, path, None)
+}
+
+/// List a directory while rejecting and draining the response as soon as the
+/// decoded entry count crosses `max_entries`. This bounds retained directory
+/// metadata for callers walking untrusted device trees.
+pub fn storage_list_bounded(
+    client: &mut FlipperClient,
+    path: &str,
+    max_entries: usize,
+) -> Result<Vec<pb_storage::File>> {
+    storage_list_with_limit(client, path, Some(max_entries))
+}
+
+fn storage_list_with_limit(
+    client: &mut FlipperClient,
+    path: &str,
+    max_entries: Option<usize>,
+) -> Result<Vec<pb_storage::File>> {
     let id = client.next_command_id();
     let req = pb::Main {
         command_id: id,
@@ -72,10 +93,18 @@ pub fn storage_list(client: &mut FlipperClient, path: &str) -> Result<Vec<pb_sto
     loop {
         let msg = read_response(&mut *client.transport)?;
         check_response(&msg, id)?;
+        let has_next = msg.has_next;
         if let Some(Content::StorageListResponse(r)) = msg.content {
+            if max_entries.is_some_and(|limit| files.len().saturating_add(r.file.len()) > limit) {
+                drain_read_stream(client, id, has_next)?;
+                return Err(FlipperError::InvalidInput(format!(
+                    "device directory listing exceeds the {}-entry limit",
+                    max_entries.expect("checked above")
+                )));
+            }
             files.extend(r.file);
         }
-        if !msg.has_next {
+        if !has_next {
             break;
         }
     }
@@ -110,10 +139,100 @@ pub fn storage_read<F>(
 where
     F: Fn(usize, usize),
 {
-    // Stat first to get total size for progress reporting
-    let total_size = storage_stat(client, path)
-        .map(|f| f.size as usize)
-        .unwrap_or(0);
+    let mut data = Vec::new();
+    storage_read_to_writer(
+        client,
+        path,
+        &mut data,
+        None,
+        |received, total| on_progress(received as usize, total as usize),
+        cancelled,
+    )?;
+    Ok(data)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageStreamSummary {
+    pub bytes: u64,
+    pub md5: String,
+}
+
+fn md5_hex(hasher: Md5) -> String {
+    format!("{:x}", hasher.finalize())
+}
+
+fn ensure_integrity(algorithm: &'static str, expected: &str, actual: &str) -> Result<()> {
+    if expected.eq_ignore_ascii_case(actual) {
+        Ok(())
+    } else {
+        Err(FlipperError::IntegrityMismatch {
+            algorithm,
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        })
+    }
+}
+
+fn drain_read_stream(
+    client: &mut FlipperClient,
+    command_id: u32,
+    mut has_next: bool,
+) -> Result<()> {
+    while has_next {
+        let response = read_response(&mut *client.transport)?;
+        check_response(&response, command_id)?;
+        has_next = response.has_next;
+    }
+    Ok(())
+}
+
+/// Stream a device file into a caller-owned writer while retaining only the
+/// current protobuf frame in memory. When an expected MD5 is supplied, the
+/// stream is rejected before the caller can commit its temporary file.
+pub fn storage_read_to_writer<W, F>(
+    client: &mut FlipperClient,
+    path: &str,
+    writer: &mut W,
+    expected_md5: Option<&str>,
+    on_progress: F,
+    cancelled: impl Fn() -> bool,
+) -> Result<StorageStreamSummary>
+where
+    W: Write,
+    F: Fn(u64, u64),
+{
+    storage_read_to_writer_exact(
+        client,
+        path,
+        writer,
+        None,
+        expected_md5,
+        on_progress,
+        cancelled,
+    )
+}
+
+/// Stream a device file only when its current stat size equals
+/// `expected_size`, and reject/drain any frame that would exceed that bound
+/// before writing its bytes.
+pub fn storage_read_to_writer_exact<W, F>(
+    client: &mut FlipperClient,
+    path: &str,
+    writer: &mut W,
+    expected_size: Option<u64>,
+    expected_md5: Option<&str>,
+    on_progress: F,
+    cancelled: impl Fn() -> bool,
+) -> Result<StorageStreamSummary>
+where
+    W: Write,
+    F: Fn(u64, u64),
+{
+    let total_size = storage_stat(client, path)?.size as u64;
+    if let Some(expected) = expected_size {
+        ensure_integrity("size", &expected.to_string(), &total_size.to_string())?;
+    }
+    on_progress(0, total_size);
 
     let id = client.next_command_id();
     let req = pb::Main {
@@ -126,36 +245,59 @@ where
     };
     write_message(&mut *client.transport, &req)?;
 
-    let mut data = Vec::new();
+    let mut bytes_written = 0u64;
+    let mut hasher = Md5::new();
     loop {
         if cancelled() {
-            // Drain remaining response frames so the protocol stays in sync
-            loop {
-                let drain = read_response(&mut *client.transport)?;
-                if !drain.has_next {
-                    break;
-                }
-            }
+            drain_read_stream(client, id, true)?;
             return Err(FlipperError::TransferCancelled);
         }
 
         let msg = read_response(&mut *client.transport)?;
         check_response(&msg, id)?;
+        let has_next = msg.has_next;
         match msg.content {
-            Some(Content::StorageReadResponse(r)) => {
-                let file = r.file.ok_or(FlipperError::UnexpectedResponse)?;
-                data.extend_from_slice(&file.data);
-                if total_size > 0 {
-                    on_progress(data.len(), total_size);
+            Some(Content::StorageReadResponse(r)) if r.file.is_some() => {
+                let file = r.file.expect("guarded above");
+                let next_size = bytes_written.saturating_add(file.data.len() as u64);
+                if next_size > total_size {
+                    drain_read_stream(client, id, has_next)?;
+                    return Err(FlipperError::IntegrityMismatch {
+                        algorithm: "size",
+                        expected: total_size.to_string(),
+                        actual: next_size.to_string(),
+                    });
                 }
+                if let Err(source) = writer.write_all(&file.data) {
+                    drain_read_stream(client, id, has_next)?;
+                    return Err(FlipperError::LocalIo {
+                        action: "writing downloaded data",
+                        source,
+                    });
+                }
+                hasher.update(&file.data);
+                bytes_written = next_size;
+                on_progress(bytes_written.min(total_size), total_size);
             }
-            _ => return Err(FlipperError::UnexpectedResponse),
+            _ => {
+                drain_read_stream(client, id, has_next)?;
+                return Err(FlipperError::UnexpectedResponse);
+            }
         }
-        if !msg.has_next {
+        if !has_next {
             break;
         }
     }
-    Ok(data)
+
+    ensure_integrity("size", &total_size.to_string(), &bytes_written.to_string())?;
+    let md5 = md5_hex(hasher);
+    if let Some(expected) = expected_md5.filter(|hash| !hash.is_empty()) {
+        ensure_integrity("md5", expected, &md5)?;
+    }
+    Ok(StorageStreamSummary {
+        bytes: bytes_written,
+        md5,
+    })
 }
 
 /// Write data to a file on the Flipper.
@@ -176,6 +318,79 @@ pub fn storage_write<F>(
 where
     F: Fn(usize, usize),
 {
+    let mut reader = Cursor::new(data);
+    storage_write_from_reader(
+        client,
+        path,
+        &mut reader,
+        data.len() as u64,
+        |sent, total| on_progress(sent as usize, total as usize),
+        cancelled,
+        || Ok(()),
+    )?;
+    Ok(())
+}
+
+fn storage_write_frame(
+    client: &mut FlipperClient,
+    command_id: u32,
+    path: &str,
+    data: &[u8],
+    has_next: bool,
+) -> Result<()> {
+    let frame = pb::Main {
+        command_id,
+        command_status: 0,
+        has_next,
+        content: Some(Content::StorageWriteRequest(pb_storage::WriteRequest {
+            path: path.to_string(),
+            file: Some(pb_storage::File {
+                r#type: 0,
+                name: String::new(),
+                size: 0,
+                data: data.to_vec(),
+                md5sum: String::new(),
+            }),
+        })),
+    };
+    write_message(&mut *client.transport, &frame)
+}
+
+fn abort_storage_write(client: &mut FlipperClient, command_id: u32, path: &str) -> Result<()> {
+    storage_write_frame(client, command_id, path, &[], false)?;
+    read_matching_response(client, command_id)?;
+    storage_delete(client, path, false)
+}
+
+fn cleanup_started_write<T>(
+    client: &mut FlipperClient,
+    command_id: u32,
+    path: &str,
+    started: bool,
+    error: FlipperError,
+) -> Result<T> {
+    if started {
+        abort_storage_write(client, command_id, path)?;
+    }
+    Err(error)
+}
+
+/// Stream a known-length reader to the device with one transport-sized buffer.
+/// Reader errors, early EOF, extra bytes, and cancellation close and remove a
+/// partially-started device write without buffering the source file.
+pub fn storage_write_from_reader<R, F>(
+    client: &mut FlipperClient,
+    path: &str,
+    reader: &mut R,
+    total_bytes: u64,
+    on_progress: F,
+    cancelled: impl Fn() -> bool,
+    before_commit: impl Fn() -> Result<()>,
+) -> Result<StorageStreamSummary>
+where
+    R: Read,
+    F: Fn(u64, u64),
+{
     let id = client.next_command_id();
     let kind = client.kind();
     let chunk_size = write_chunk_size(kind);
@@ -183,73 +398,142 @@ where
         "StorageWriteStart",
         format!(
             "path={} bytes={} chunk_size={} transport={:?}",
-            path,
-            data.len(),
-            chunk_size,
-            kind
+            path, total_bytes, chunk_size, kind
         ),
     );
+    on_progress(0, total_bytes);
 
-    // Ensure at least one frame is sent even for empty files
-    let chunks: Vec<&[u8]> = if data.is_empty() {
-        vec![&[]]
-    } else {
-        data.chunks(chunk_size).collect()
-    };
-    let total_chunks = chunks.len();
-    let total_bytes = data.len();
-    let mut bytes_sent = 0usize;
+    let mut buffer = vec![0u8; chunk_size];
+    let mut bytes_sent = 0u64;
+    let mut started = false;
+    let mut hasher = Md5::new();
 
-    for (i, chunk) in chunks.iter().enumerate() {
+    while bytes_sent < total_bytes {
         if cancelled() {
-            // Send a final empty chunk to close the write stream cleanly
-            let abort_frame = pb::Main {
-                command_id: id,
-                command_status: 0,
-                has_next: false,
-                content: Some(Content::StorageWriteRequest(pb_storage::WriteRequest {
-                    path: path.to_string(),
-                    file: Some(pb_storage::File {
-                        r#type: 0,
-                        name: String::new(),
-                        size: 0,
-                        data: Vec::new(),
-                        md5sum: String::new(),
-                    }),
-                })),
-            };
-            write_message(&mut *client.transport, &abort_frame)?;
-            let _ = read_response(&mut *client.transport); // read the response
-                                                           // Delete the incomplete file
-            let _ = storage_delete(client, path, false);
-            return Err(FlipperError::TransferCancelled);
+            return cleanup_started_write(
+                client,
+                id,
+                path,
+                started,
+                FlipperError::TransferCancelled,
+            );
         }
 
-        let is_last = i == total_chunks - 1;
-        let frame = pb::Main {
-            command_id: id,
-            command_status: 0,
-            has_next: !is_last,
-            content: Some(Content::StorageWriteRequest(pb_storage::WriteRequest {
-                path: path.to_string(),
-                file: Some(pb_storage::File {
-                    r#type: 0, // FileType::File
-                    name: String::new(),
-                    size: 0,
-                    data: chunk.to_vec(),
-                    md5sum: String::new(),
-                }),
-            })),
-        };
-        write_message(&mut *client.transport, &frame)?;
-        bytes_sent = bytes_sent.saturating_add(chunk.len()).min(total_bytes);
+        let wanted = (total_bytes - bytes_sent).min(chunk_size as u64) as usize;
+        let mut filled = 0usize;
+        while filled < wanted {
+            match reader.read(&mut buffer[filled..wanted]) {
+                Ok(0) => {
+                    return cleanup_started_write(
+                        client,
+                        id,
+                        path,
+                        started,
+                        FlipperError::IntegrityMismatch {
+                            algorithm: "size",
+                            expected: total_bytes.to_string(),
+                            actual: (bytes_sent + filled as u64).to_string(),
+                        },
+                    )
+                }
+                Ok(read) => filled += read,
+                Err(source) => {
+                    return cleanup_started_write(
+                        client,
+                        id,
+                        path,
+                        started,
+                        FlipperError::LocalIo {
+                            action: "reading upload source",
+                            source,
+                        },
+                    )
+                }
+            }
+        }
+
+        let is_last = bytes_sent + filled as u64 == total_bytes;
+        if is_last {
+            let mut extra = [0u8; 1];
+            match reader.read(&mut extra) {
+                Ok(0) => {}
+                Ok(read) => {
+                    return cleanup_started_write(
+                        client,
+                        id,
+                        path,
+                        started,
+                        FlipperError::IntegrityMismatch {
+                            algorithm: "size",
+                            expected: total_bytes.to_string(),
+                            actual: (total_bytes + read as u64).to_string(),
+                        },
+                    )
+                }
+                Err(source) => {
+                    return cleanup_started_write(
+                        client,
+                        id,
+                        path,
+                        started,
+                        FlipperError::LocalIo {
+                            action: "validating upload source length",
+                            source,
+                        },
+                    )
+                }
+            }
+            if cancelled() {
+                return cleanup_started_write(
+                    client,
+                    id,
+                    path,
+                    started,
+                    FlipperError::TransferCancelled,
+                );
+            }
+            if let Err(error) = before_commit() {
+                return cleanup_started_write(client, id, path, started, error);
+            }
+        }
+
+        storage_write_frame(client, id, path, &buffer[..filled], !is_last)?;
+        started = true;
+        hasher.update(&buffer[..filled]);
+        bytes_sent += filled as u64;
         on_progress(bytes_sent, total_bytes);
+    }
+
+    if total_bytes == 0 {
+        let mut extra = [0u8; 1];
+        match reader.read(&mut extra) {
+            Ok(0) => {}
+            Ok(read) => {
+                return Err(FlipperError::IntegrityMismatch {
+                    algorithm: "size",
+                    expected: "0".into(),
+                    actual: read.to_string(),
+                })
+            }
+            Err(source) => {
+                return Err(FlipperError::LocalIo {
+                    action: "validating empty upload source",
+                    source,
+                })
+            }
+        }
+        if cancelled() {
+            return Err(FlipperError::TransferCancelled);
+        }
+        before_commit()?;
+        storage_write_frame(client, id, path, &[], false)?;
+        on_progress(0, 0);
     }
 
     // Device responds once with Empty after receiving all chunks
     diag::log_event(
         "StorageWriteAwaitAck",
-        format!("command_id={} bytes={}", id, total_bytes),
+        format!("command_id={} bytes={}", id, bytes_sent),
     );
     if kind == TransportKind::Ble {
         client.transport.set_timeout(BLE_WRITE_ACK_TIMEOUT)?;
@@ -262,9 +546,25 @@ where
     ack_result?;
     diag::log_event(
         "StorageWriteComplete",
-        format!("command_id={} bytes={}", id, total_bytes),
+        format!("command_id={} bytes={}", id, bytes_sent),
     );
-    Ok(())
+    Ok(StorageStreamSummary {
+        bytes: bytes_sent,
+        md5: md5_hex(hasher),
+    })
+}
+
+pub fn storage_md5sum(client: &mut FlipperClient, path: &str) -> Result<String> {
+    let response = send_single(
+        client,
+        Content::StorageMd5sumRequest(pb_storage::Md5sumRequest {
+            path: path.to_string(),
+        }),
+    )?;
+    match response.content {
+        Some(Content::StorageMd5sumResponse(response)) => Ok(response.md5sum),
+        _ => Err(FlipperError::UnexpectedResponse),
+    }
 }
 
 /// Rename or move a file/directory on the Flipper.
@@ -429,6 +729,60 @@ mod tests {
             }
         }
 
+        fn stat_response(response_command_id: u32, size: u32) -> pb::Main {
+            pb::Main {
+                command_id: response_command_id,
+                command_status: 0,
+                has_next: false,
+                content: Some(Content::StorageStatResponse(pb_storage::StatResponse {
+                    file: Some(pb_storage::File {
+                        r#type: 0,
+                        name: String::new(),
+                        size,
+                        data: Vec::new(),
+                        md5sum: String::new(),
+                    }),
+                })),
+            }
+        }
+
+        fn read_response(response_command_id: u32, data: Vec<u8>, has_next: bool) -> pb::Main {
+            pb::Main {
+                command_id: response_command_id,
+                command_status: 0,
+                has_next,
+                content: Some(Content::StorageReadResponse(pb_storage::ReadResponse {
+                    file: Some(pb_storage::File {
+                        r#type: 0,
+                        name: String::new(),
+                        size: data.len() as u32,
+                        data,
+                        md5sum: String::new(),
+                    }),
+                })),
+            }
+        }
+
+        fn list_response(response_command_id: u32, names: &[&str], has_next: bool) -> pb::Main {
+            pb::Main {
+                command_id: response_command_id,
+                command_status: 0,
+                has_next,
+                content: Some(Content::StorageListResponse(pb_storage::ListResponse {
+                    file: names
+                        .iter()
+                        .map(|name| pb_storage::File {
+                            r#type: 0,
+                            name: (*name).into(),
+                            size: 1,
+                            data: Vec::new(),
+                            md5sum: String::new(),
+                        })
+                        .collect(),
+                })),
+            }
+        }
+
         fn timeout(kind: TransportKind) -> (Self, Arc<Mutex<Vec<u8>>>) {
             let writes = Arc::new(Mutex::new(Vec::new()));
             (
@@ -561,6 +915,431 @@ mod tests {
             messages.push(pb::Main::decode(body.as_slice()).unwrap());
         }
         messages
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        let mut hasher = Md5::new();
+        hasher.update(bytes);
+        md5_hex(hasher)
+    }
+
+    fn read_responses(data: &[u8], chunk_size: usize) -> Vec<pb::Main> {
+        let mut responses = vec![RecordingTransport::stat_response(1, data.len() as u32)];
+        if data.is_empty() {
+            responses.push(RecordingTransport::read_response(2, Vec::new(), false));
+            return responses;
+        }
+        let chunks = data.chunks(chunk_size).collect::<Vec<_>>();
+        for (index, chunk) in chunks.iter().enumerate() {
+            responses.push(RecordingTransport::read_response(
+                2,
+                chunk.to_vec(),
+                index + 1 != chunks.len(),
+            ));
+        }
+        responses
+    }
+
+    struct FailingReader {
+        data: Vec<u8>,
+        position: usize,
+        fail_at: usize,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.position >= self.fail_at {
+                return Err(io::Error::other("reader failed"));
+            }
+            let available = self
+                .fail_at
+                .saturating_sub(self.position)
+                .min(self.data.len().saturating_sub(self.position));
+            let take = available.min(buffer.len());
+            buffer[..take].copy_from_slice(&self.data[self.position..self.position + take]);
+            self.position += take;
+            Ok(take)
+        }
+    }
+
+    struct FailingWriter {
+        written: Vec<u8>,
+        fail_at: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.written.len() >= self.fail_at {
+                return Err(io::Error::other("writer failed"));
+            }
+            let take = data.len().min(self.fail_at - self.written.len());
+            self.written.extend_from_slice(&data[..take]);
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_upload_covers_empty_exact_boundary_boundary_plus_one_and_multi_chunk() {
+        for size in [
+            0,
+            SERIAL_WRITE_CHUNK_SIZE,
+            SERIAL_WRITE_CHUNK_SIZE + 1,
+            3 * SERIAL_WRITE_CHUNK_SIZE + 17,
+        ] {
+            let (transport, writes) = RecordingTransport::new(TransportKind::Serial, 1);
+            let mut client = FlipperClient::new(Box::new(transport));
+            let data = vec![0x5a; size];
+            let mut reader = Cursor::new(data.as_slice());
+            let progress = Arc::new(Mutex::new(Vec::new()));
+            let progress_callback = Arc::clone(&progress);
+
+            let summary = storage_write_from_reader(
+                &mut client,
+                "/ext/test.bin",
+                &mut reader,
+                size as u64,
+                |sent, total| progress_callback.lock().unwrap().push((sent, total)),
+                || false,
+                || Ok(()),
+            )
+            .unwrap();
+
+            assert_eq!(summary.bytes, size as u64);
+            assert_eq!(summary.md5, digest(&data));
+            let frames = decode_written_messages(&writes.lock().unwrap());
+            let expected_frames = if size == 0 {
+                1
+            } else {
+                size.div_ceil(SERIAL_WRITE_CHUNK_SIZE)
+            };
+            assert_eq!(frames.len(), expected_frames, "size={size}");
+            for (index, frame) in frames.iter().enumerate() {
+                let Some(Content::StorageWriteRequest(request)) = &frame.content else {
+                    panic!("expected write frame");
+                };
+                assert!(request.file.as_ref().unwrap().data.len() <= SERIAL_WRITE_CHUNK_SIZE);
+                assert_eq!(frame.has_next, index + 1 != frames.len());
+            }
+            let progress = progress.lock().unwrap();
+            assert_eq!(progress.first(), Some(&(0, size as u64)));
+            assert_eq!(progress.last(), Some(&(size as u64, size as u64)));
+            assert!(progress.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        }
+    }
+
+    #[test]
+    fn streaming_download_covers_empty_exact_boundary_boundary_plus_one_and_multi_chunk() {
+        for size in [
+            0,
+            SERIAL_WRITE_CHUNK_SIZE,
+            SERIAL_WRITE_CHUNK_SIZE + 1,
+            3 * SERIAL_WRITE_CHUNK_SIZE + 17,
+        ] {
+            let data = vec![0x6b; size];
+            let responses = read_responses(&data, SERIAL_WRITE_CHUNK_SIZE);
+            let (transport, _) =
+                RecordingTransport::with_responses(TransportKind::Serial, responses);
+            let mut client = FlipperClient::new(Box::new(transport));
+            let mut output = Vec::new();
+            let progress = Arc::new(Mutex::new(Vec::new()));
+            let progress_callback = Arc::clone(&progress);
+
+            let summary = storage_read_to_writer(
+                &mut client,
+                "/ext/test.bin",
+                &mut output,
+                Some(&digest(&data)),
+                |received, total| progress_callback.lock().unwrap().push((received, total)),
+                || false,
+            )
+            .unwrap();
+
+            assert_eq!(output, data);
+            assert_eq!(summary.bytes, size as u64);
+            assert_eq!(summary.md5, digest(&output));
+            let progress = progress.lock().unwrap();
+            assert_eq!(progress.first(), Some(&(0, size as u64)));
+            assert_eq!(progress.last(), Some(&(size as u64, size as u64)));
+            assert!(progress.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        }
+    }
+
+    #[test]
+    fn bounded_listing_rejects_and_drains_before_retaining_excess_entries() {
+        let responses = vec![
+            RecordingTransport::list_response(1, &["a", "b"], true),
+            RecordingTransport::list_response(1, &["c"], false),
+            RecordingTransport::stat_response(2, 9),
+        ];
+        let (transport, _) = RecordingTransport::with_responses(TransportKind::Serial, responses);
+        let mut client = FlipperClient::new(Box::new(transport));
+
+        assert!(matches!(
+            storage_list_bounded(&mut client, "/ext", 1),
+            Err(FlipperError::InvalidInput(_))
+        ));
+        assert_eq!(storage_stat(&mut client, "/ext/next").unwrap().size, 9);
+    }
+
+    #[test]
+    fn streamed_download_rejects_declared_size_overflow_before_writer_io() {
+        let responses = vec![
+            RecordingTransport::stat_response(1, 3),
+            RecordingTransport::read_response(2, vec![1, 2, 3, 4], false),
+        ];
+        let (transport, _) = RecordingTransport::with_responses(TransportKind::Serial, responses);
+        let mut client = FlipperClient::new(Box::new(transport));
+        let mut output = Vec::new();
+
+        assert!(matches!(
+            storage_read_to_writer_exact(
+                &mut client,
+                "/ext/test.bin",
+                &mut output,
+                Some(3),
+                None,
+                |_, _| {},
+                || false,
+            ),
+            Err(FlipperError::IntegrityMismatch {
+                algorithm: "size",
+                ..
+            })
+        ));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn streaming_upload_cancellation_and_reader_failure_abort_partial_device_file() {
+        for reader_fails in [false, true] {
+            let responses = vec![
+                RecordingTransport::ok_response(1),
+                RecordingTransport::ok_response(2),
+            ];
+            let (transport, writes) =
+                RecordingTransport::with_responses(TransportKind::Serial, responses);
+            let mut client = FlipperClient::new(Box::new(transport));
+            let data = vec![0x7c; SERIAL_WRITE_CHUNK_SIZE * 2];
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_after_first = Arc::clone(&cancelled);
+
+            let error = if reader_fails {
+                let mut reader = FailingReader {
+                    data,
+                    position: 0,
+                    fail_at: SERIAL_WRITE_CHUNK_SIZE,
+                };
+                storage_write_from_reader(
+                    &mut client,
+                    "/ext/test.bin",
+                    &mut reader,
+                    (SERIAL_WRITE_CHUNK_SIZE * 2) as u64,
+                    |_, _| {},
+                    || false,
+                    || Ok(()),
+                )
+                .unwrap_err()
+            } else {
+                let mut reader = Cursor::new(data);
+                storage_write_from_reader(
+                    &mut client,
+                    "/ext/test.bin",
+                    &mut reader,
+                    (SERIAL_WRITE_CHUNK_SIZE * 2) as u64,
+                    |sent, _| {
+                        if sent > 0 {
+                            cancel_after_first.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    },
+                    || cancelled.load(std::sync::atomic::Ordering::Acquire),
+                    || Ok(()),
+                )
+                .unwrap_err()
+            };
+
+            assert!(matches!(
+                error,
+                FlipperError::LocalIo { .. } | FlipperError::TransferCancelled
+            ));
+            let frames = decode_written_messages(&writes.lock().unwrap());
+            assert!(matches!(
+                &frames[0].content,
+                Some(Content::StorageWriteRequest(_))
+            ));
+            assert!(matches!(
+                &frames[1].content,
+                Some(Content::StorageWriteRequest(_))
+            ));
+            assert!(!frames[1].has_next);
+            assert!(matches!(
+                &frames[2].content,
+                Some(Content::StorageDeleteRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn streaming_upload_commit_barrier_failure_aborts_partial_device_file() {
+        let responses = vec![
+            RecordingTransport::ok_response(1),
+            RecordingTransport::ok_response(2),
+        ];
+        let (transport, writes) =
+            RecordingTransport::with_responses(TransportKind::Serial, responses);
+        let mut client = FlipperClient::new(Box::new(transport));
+        let data = vec![0x4d; SERIAL_WRITE_CHUNK_SIZE * 2];
+        let mut reader = Cursor::new(data);
+
+        let error = storage_write_from_reader(
+            &mut client,
+            "/ext/test.bin",
+            &mut reader,
+            (SERIAL_WRITE_CHUNK_SIZE * 2) as u64,
+            |_, _| {},
+            || false,
+            || Err(FlipperError::TransferCancelled),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, FlipperError::TransferCancelled));
+        let frames = decode_written_messages(&writes.lock().unwrap());
+        assert_eq!(frames.len(), 3);
+        let Some(Content::StorageWriteRequest(first)) = &frames[0].content else {
+            panic!("expected initial upload frame");
+        };
+        assert_eq!(
+            first.file.as_ref().unwrap().data.len(),
+            SERIAL_WRITE_CHUNK_SIZE
+        );
+        assert!(frames[0].has_next);
+        let Some(Content::StorageWriteRequest(abort)) = &frames[1].content else {
+            panic!("expected terminal abort frame");
+        };
+        assert!(abort.file.as_ref().unwrap().data.is_empty());
+        assert!(!frames[1].has_next);
+        assert!(matches!(
+            &frames[2].content,
+            Some(Content::StorageDeleteRequest(_))
+        ));
+    }
+
+    #[test]
+    fn streaming_download_writer_failure_and_cancel_drain_the_response_stream() {
+        for writer_fails in [false, true] {
+            let data = vec![0x3d; SERIAL_WRITE_CHUNK_SIZE * 2];
+            let mut responses = read_responses(&data, SERIAL_WRITE_CHUNK_SIZE);
+            responses.push(RecordingTransport::stat_response(3, 9));
+            let (transport, _) =
+                RecordingTransport::with_responses(TransportKind::Serial, responses);
+            let mut client = FlipperClient::new(Box::new(transport));
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_after_first = Arc::clone(&cancelled);
+
+            let error = if writer_fails {
+                let mut writer = FailingWriter {
+                    written: Vec::new(),
+                    fail_at: SERIAL_WRITE_CHUNK_SIZE,
+                };
+                storage_read_to_writer(
+                    &mut client,
+                    "/ext/test.bin",
+                    &mut writer,
+                    None,
+                    |_, _| {},
+                    || false,
+                )
+                .unwrap_err()
+            } else {
+                let mut writer = Vec::new();
+                storage_read_to_writer(
+                    &mut client,
+                    "/ext/test.bin",
+                    &mut writer,
+                    None,
+                    |received, _| {
+                        if received > 0 {
+                            cancel_after_first.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    },
+                    || cancelled.load(std::sync::atomic::Ordering::Acquire),
+                )
+                .unwrap_err()
+            };
+            assert!(matches!(
+                error,
+                FlipperError::LocalIo { .. } | FlipperError::TransferCancelled
+            ));
+            assert_eq!(storage_stat(&mut client, "/ext/next.bin").unwrap().size, 9);
+        }
+    }
+
+    #[test]
+    fn streaming_integrity_rejects_hash_size_and_source_length_mismatch() {
+        let data = b"integrity".to_vec();
+        let (transport, _) = RecordingTransport::with_responses(
+            TransportKind::Serial,
+            read_responses(&data, SERIAL_WRITE_CHUNK_SIZE),
+        );
+        let mut client = FlipperClient::new(Box::new(transport));
+        let mut output = Vec::new();
+        assert!(matches!(
+            storage_read_to_writer(
+                &mut client,
+                "/ext/test.bin",
+                &mut output,
+                Some("00000000000000000000000000000000"),
+                |_, _| {},
+                || false,
+            ),
+            Err(FlipperError::IntegrityMismatch {
+                algorithm: "md5",
+                ..
+            })
+        ));
+
+        let responses = vec![
+            RecordingTransport::stat_response(1, 99),
+            RecordingTransport::read_response(2, data.clone(), false),
+        ];
+        let (transport, _) = RecordingTransport::with_responses(TransportKind::Serial, responses);
+        let mut client = FlipperClient::new(Box::new(transport));
+        assert!(matches!(
+            storage_read_to_writer(
+                &mut client,
+                "/ext/test.bin",
+                &mut Vec::new(),
+                None,
+                |_, _| {},
+                || false,
+            ),
+            Err(FlipperError::IntegrityMismatch {
+                algorithm: "size",
+                ..
+            })
+        ));
+
+        let (transport, _) = RecordingTransport::new(TransportKind::Serial, 1);
+        let mut client = FlipperClient::new(Box::new(transport));
+        let mut extra = Cursor::new(vec![1u8; SERIAL_WRITE_CHUNK_SIZE + 1]);
+        assert!(matches!(
+            storage_write_from_reader(
+                &mut client,
+                "/ext/test.bin",
+                &mut extra,
+                SERIAL_WRITE_CHUNK_SIZE as u64,
+                |_, _| {},
+                || false,
+                || Ok(()),
+            ),
+            Err(FlipperError::IntegrityMismatch {
+                algorithm: "size",
+                ..
+            })
+        ));
     }
 
     #[test]

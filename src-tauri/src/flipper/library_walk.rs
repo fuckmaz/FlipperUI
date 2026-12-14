@@ -8,11 +8,61 @@
 use crate::commands::path::DevicePath;
 use crate::error::Result;
 
+/// Metadata discovered once by the cooperative directory index and reused by
+/// prewalk plus every library parser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedFile {
+    pub path: String,
+    pub root: String,
+    pub size: u32,
+    pub md5: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedDirectory {
+    pub path: String,
+    pub entry_count: u32,
+    pub largest_file: Option<IndexedFile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryIndex {
+    pub directories: Vec<IndexedDirectory>,
+    pub files: Vec<IndexedFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheIntegrity {
+    TimestampAndSize,
+    TimestampSizeAndMd5,
+}
+
+/// One freshness rule shared by all six libraries. MD5 is deliberately
+/// selective: when the device advertises a digest for an integrity-sensitive
+/// file it must match; firmware that omits list digests falls back to the
+/// timestamp+size contract instead of forcing a full read on every scan.
+pub fn cache_is_fresh(
+    cached_mtime: Option<u32>,
+    cached_size: u32,
+    cached_md5: Option<&str>,
+    current_mtime: Option<u32>,
+    file: &IndexedFile,
+    integrity: CacheIntegrity,
+) -> bool {
+    let metadata_matches =
+        current_mtime.is_some() && cached_mtime == current_mtime && cached_size == file.size;
+    if !metadata_matches {
+        return false;
+    }
+    match (integrity, file.md5.as_deref()) {
+        (CacheIntegrity::TimestampSizeAndMd5, Some(current_md5)) => cached_md5 == Some(current_md5),
+        _ => true,
+    }
+}
+
 /// Progress callback fired after each parsed file. `scanned` ≤ `total`.
 /// Re-exported under the same alias each scanner already used so call sites
 /// don't need to change.
-pub type ScanProgress<'a> = &'a mut dyn FnMut(u32, u32, &str);
-
 /// True if `path` is `excluded` itself or sits underneath an `excluded`
 /// entry. Trailing slashes on entries are tolerated.
 pub fn is_excluded(path: &str, excluded: &[String]) -> bool {
@@ -105,5 +155,74 @@ mod tests {
     fn basename_strips_directory() {
         assert_eq!(file_basename("/ext/nfc/x.nfc"), "x.nfc");
         assert_eq!(file_basename("x.nfc"), "x.nfc");
+    }
+
+    #[test]
+    fn freshness_requires_timestamp_and_size_for_every_library() {
+        let file = IndexedFile {
+            path: "/ext/nfc/card.nfc".into(),
+            root: "/ext/nfc".into(),
+            size: 42,
+            md5: None,
+        };
+        assert!(cache_is_fresh(
+            Some(7),
+            42,
+            None,
+            Some(7),
+            &file,
+            CacheIntegrity::TimestampAndSize,
+        ));
+        assert!(!cache_is_fresh(
+            Some(7),
+            41,
+            None,
+            Some(7),
+            &file,
+            CacheIntegrity::TimestampAndSize,
+        ));
+        assert!(!cache_is_fresh(
+            Some(6),
+            42,
+            None,
+            Some(7),
+            &file,
+            CacheIntegrity::TimestampAndSize,
+        ));
+    }
+
+    #[test]
+    fn md5_policy_is_selective_and_deterministic() {
+        let mut file = IndexedFile {
+            path: "/ext/apps/demo.fap".into(),
+            root: "/ext/apps".into(),
+            size: 99,
+            md5: Some("new-digest".into()),
+        };
+        assert!(!cache_is_fresh(
+            Some(10),
+            99,
+            Some("old-digest"),
+            Some(10),
+            &file,
+            CacheIntegrity::TimestampSizeAndMd5,
+        ));
+        assert!(cache_is_fresh(
+            Some(10),
+            99,
+            Some("new-digest"),
+            Some(10),
+            &file,
+            CacheIntegrity::TimestampSizeAndMd5,
+        ));
+        file.md5 = None;
+        assert!(cache_is_fresh(
+            Some(10),
+            99,
+            None,
+            Some(10),
+            &file,
+            CacheIntegrity::TimestampSizeAndMd5,
+        ));
     }
 }

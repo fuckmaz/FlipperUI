@@ -15,6 +15,7 @@ pub mod library_prewalk;
 pub mod library_scan;
 pub mod nfc;
 pub mod path;
+pub mod recovery;
 pub mod rfid;
 pub mod storage;
 pub mod subghz;

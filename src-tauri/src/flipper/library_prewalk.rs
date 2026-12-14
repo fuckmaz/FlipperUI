@@ -8,15 +8,9 @@
 //!
 //! This module only issues `StorageList` calls — no file contents are read.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
 use serde::Serialize;
 
-use crate::error::{FlipperError, Result};
-use crate::flipper::client::FlipperClient;
-use crate::flipper::library_walk::{self, ScanProgress};
-use crate::flipper::storage;
+use crate::flipper::library_walk::{self, DirectoryIndex};
 
 /// Directory direct-children cap on the Flipper FatFS. Stock firmware
 /// degrades sharply once a directory crosses this; 254 is the common ceiling
@@ -44,30 +38,20 @@ pub struct LargestFile {
     pub size: u64,
 }
 
-/// Walk every root recursively, collecting one [`DirStat`] per directory.
-/// Subtrees matching `excluded` are skipped entirely.
-pub fn prewalk(
-    client: &mut FlipperClient,
-    roots: &[&str],
-    excluded: &[String],
-    cancelled: &Arc<AtomicBool>,
-    on_progress: ScanProgress,
-) -> Result<Vec<DirStat>> {
-    let mut out = Vec::new();
-    let mut visited: u32 = 0;
-    for root in roots {
-        walk(
-            client,
-            root,
-            excluded,
-            cancelled,
-            &mut visited,
-            on_progress,
-            &mut out,
-        )?;
-    }
-    on_progress(visited, visited, "");
-    Ok(out)
+/// Convert the same directory index consumed by scans into prewalk rows.
+pub fn from_index(index: DirectoryIndex) -> Vec<DirStat> {
+    index
+        .directories
+        .into_iter()
+        .map(|directory| DirStat {
+            path: directory.path,
+            entry_count: directory.entry_count,
+            largest_file: directory.largest_file.map(|file| LargestFile {
+                name: library_walk::file_basename(&file.path).to_string(),
+                size: file.size as u64,
+            }),
+        })
+        .collect()
 }
 
 /// Filter a full prewalk result down to the rows the modal cares about.
@@ -81,82 +65,6 @@ pub fn flagged(stats: Vec<DirStat>) -> Vec<DirStat> {
                     .is_some_and(|f| f.size > LARGE_FILE_BYTES)
         })
         .collect()
-}
-
-fn walk(
-    client: &mut FlipperClient,
-    dir: &str,
-    excluded: &[String],
-    cancelled: &Arc<AtomicBool>,
-    visited: &mut u32,
-    on_progress: ScanProgress,
-    out: &mut Vec<DirStat>,
-) -> Result<()> {
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(FlipperError::TransferCancelled);
-    }
-    if library_walk::is_excluded(dir, excluded) {
-        return Ok(());
-    }
-
-    // `storage_list` here can legitimately fail when a root doesn't exist on
-    // this device (e.g. a user with no /ext/nfc folder). Treat the directory
-    // as empty rather than aborting the whole prewalk.
-    let files = match storage::storage_list(client, dir) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(?e, %dir, "prewalk: skipping unreadable directory");
-            return Ok(());
-        }
-    };
-
-    *visited = visited.saturating_add(1);
-    on_progress(*visited, 0, dir);
-
-    let mut entry_count: u32 = 0;
-    let mut largest: Option<LargestFile> = None;
-    let mut subdirs: Vec<String> = Vec::new();
-
-    for f in &files {
-        entry_count = entry_count.saturating_add(1);
-        if f.r#type == 1 {
-            // Subdirectory — recurse later (after we've recorded this dir's stats).
-            match library_walk::join_path(dir, &f.name) {
-                Ok(child) => subdirs.push(child),
-                Err(e) => {
-                    tracing::warn!(?e, %dir, name = %f.name, "prewalk: invalid child name");
-                }
-            }
-        } else {
-            let size = f.size as u64;
-            if largest.as_ref().is_none_or(|cur| size > cur.size) {
-                largest = Some(LargestFile {
-                    name: f.name.clone(),
-                    size,
-                });
-            }
-        }
-    }
-
-    out.push(DirStat {
-        path: dir.to_string(),
-        entry_count,
-        largest_file: largest,
-    });
-
-    for child in subdirs {
-        walk(
-            client,
-            &child,
-            excluded,
-            cancelled,
-            visited,
-            on_progress,
-            out,
-        )?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
