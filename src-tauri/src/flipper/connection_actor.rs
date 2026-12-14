@@ -4069,7 +4069,11 @@ mod tests {
                     }
                     self.probe.waiting_reads.fetch_sub(1, Ordering::SeqCst);
                 } else {
-                    let (next, timeout) = available.wait_timeout(input, self.timeout).unwrap();
+                    // A condition variable may wake without a byte. Returning
+                    // Ok(0) here would tell the actor that the device disconnected.
+                    let (next, timeout) = available
+                        .wait_timeout_while(input, self.timeout, |bytes| bytes.is_empty())
+                        .unwrap();
                     input = next;
                     self.probe.waiting_reads.fetch_sub(1, Ordering::SeqCst);
                     if timeout.timed_out() && input.is_empty() {
@@ -5029,12 +5033,31 @@ mod tests {
         shutdown(&handle).await;
     }
 
+    #[test]
+    fn interactive_empty_notification_is_not_end_of_stream() {
+        let (mut transport, probe) = InteractiveTransport::new(Vec::new(), TransportKind::Serial);
+        transport.timeout = Duration::from_millis(150);
+        let reader = std::thread::spawn(move || transport.read(&mut [0u8]));
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while probe.waiting_reads.load(Ordering::Acquire) == 0 && !reader.is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        // Take the input lock so that the reader has actually entered wait.
+        let guard = probe.input.0.lock().unwrap();
+        probe.input.1.notify_all();
+        drop(guard);
+        assert_eq!(
+            reader.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[tokio::test]
     async fn full_control_queue_reverts_screen_stop_transition_and_stream_continues() {
         let (handle, probe) = interactive_handle_with_capacity(Vec::new(), TransportKind::Ble, 1);
         acknowledge_start(&handle, &probe).await;
-        let reads = probe.read_calls.load(Ordering::Acquire);
-        wait_for_count(&probe.read_calls, reads + 1).await;
+        let read_block = block_next_empty_read(&probe).await;
 
         let input = handle.submit_screen_input(0, INPUT_PRESS).unwrap();
         let rejected = bounded(handle.stop_screen_stream()).await;
@@ -5042,6 +5065,9 @@ mod tests {
         assert!(matches!(rejected, Err(ConnectionActorError::QueueFull)));
         assert_eq!(handle.state(), ConnectionState::ScreenStreaming);
 
+        // Release the reader only after both submissions have completed.
+        probe.push(screen_frame(1));
+        drop(read_block);
         wait_for_count(&probe.flushes, 2).await;
         let input_id = probe.decoded_writes().last().unwrap().command_id;
         probe.push(response(input_id, false));
@@ -5135,8 +5161,7 @@ mod tests {
     async fn stop_preclaim_preserves_older_screen_input_in_fifo_order() {
         let (handle, probe) = interactive_handle_with_capacity(Vec::new(), TransportKind::Ble, 4);
         acknowledge_start(&handle, &probe).await;
-        let idle_reads = probe.read_calls.load(Ordering::Acquire);
-        wait_for_count(&probe.read_calls, idle_reads + 1).await;
+        let read_block = block_next_empty_read(&probe).await;
 
         let base_flushes = probe.flushes.load(Ordering::Acquire);
         let input = handle.submit_screen_input(3, INPUT_PRESS).unwrap();
@@ -5148,6 +5173,9 @@ mod tests {
             "Stop preclaim must not alter actual mode before older input runs"
         );
 
+        // Release the reader only after both submissions have completed.
+        probe.push(screen_frame(1));
+        drop(read_block);
         wait_for_count(&probe.flushes, base_flushes + 1).await;
         let input_command = probe.decoded_writes().last().unwrap().clone();
         assert!(matches!(

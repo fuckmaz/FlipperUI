@@ -1211,10 +1211,9 @@ fn unpack_update_archive_with_limits(bytes: &[u8], limits: ArchiveLimits) -> Res
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Write as _;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use std::thread;
 
     use super::*;
@@ -1329,7 +1328,9 @@ mod tests {
                 stream.write_all(response_prefix).unwrap();
                 stream.flush().unwrap();
             }
-            thread::sleep(Duration::from_millis(500));
+            // Keep the socket open beyond the two-second assertion so an
+            // early server close cannot be mistaken for a client timeout.
+            thread::sleep(Duration::from_secs(3));
         });
         format!("http://{address}/firmware")
     }
@@ -1468,21 +1469,18 @@ mod tests {
     #[test]
     fn body_deadline_bounds_stalled_read_and_then_observes_cancel() {
         let url = spawn_stalled_http_server(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nx",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n",
         );
         let overall_timeout = Duration::from_millis(150);
         let started = Instant::now();
         let response =
             call_with_remaining_deadline(&url, started, overall_timeout, "test request").unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_writer = Arc::clone(&cancelled);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(25));
-            cancel_writer.store(true, Ordering::SeqCst);
-        });
-
+        // No body bytes are sent. Admit the first read, then report cancellation
+        // when the stalled read fails. A sleeping thread can miss that check
+        // entirely if the test runner is busy.
+        let cancelled = Cell::new(false);
         let error = read_download_response(response, started, overall_timeout, |_, _| {}, &|| {
-            cancelled.load(Ordering::SeqCst)
+            cancelled.replace(true)
         })
         .unwrap_err();
         assert!(matches!(error, FlipperError::TransferCancelled));
