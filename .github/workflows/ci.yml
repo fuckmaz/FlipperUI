@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-26-intel, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -86,23 +86,20 @@ jobs:
   # Full Tauri bundle build on each desktop target — catches platform-specific
   # build issues and produces artifacts for manual testing.
   #
-  # macOS gets two entries: one native Apple Silicon build and one Intel build
-  # cross-compiled on the same runner via the `x86_64-apple-darwin` Rust target.
-  # The host SDK on `macos-latest` ships both architectures, so cross-compiling
-  # works without needing a second runner. Each (os, target) pair writes its
-  # bundle under `target/<target>/release/bundle/...`; the `bundle_path` matrix
-  # value keeps the upload step tidy.
+  # Both macOS targets use the Intel runner pool to avoid arm64 queue
+  # starvation. The SDK supports both architectures. Pass the Rust target
+  # explicitly and keep build products and caches separate for each one.
   bundle:
     name: Bundle — tauri build (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-26-intel
             target: aarch64-apple-darwin
             label: macOS-AppleSilicon
             bundle_path: target/aarch64-apple-darwin/release/bundle
-          - os: macos-latest
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             label: macOS-Intel
             bundle_path: target/x86_64-apple-darwin/release/bundle

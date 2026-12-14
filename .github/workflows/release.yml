@@ -24,11 +24,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          # Use the same Intel hosts and explicit Rust targets as CI.
+          - platform: macos-26-intel
             rust_target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
             label: macOS-AppleSilicon
-          - platform: macos-latest
+          - platform: macos-26-intel
             rust_target: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
             label: macOS-Intel
