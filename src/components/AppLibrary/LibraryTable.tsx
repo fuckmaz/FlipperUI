@@ -14,12 +14,15 @@ import {
 } from "lucide-react";
 import { useFlipperStore } from "../../store/useFlipperStore";
 import {
+  appsReadIcon,
   appStart,
   storageDelete,
   storageRead,
   storageRename,
 } from "../../lib/tauri";
-import { saveAppsCache } from "../../lib/appsCache";
+import { useVisibleIcons } from "./useVisibleIcons";
+import { automaticIconLimit, matchesIcon } from "../../lib/iconQueue";
+import { saveAppIcons, saveAppsCache } from "../../lib/appsCache";
 import { useExportDrag } from "../../hooks/useExportDrag";
 import { relativeDir, parentDir } from "../../lib/path";
 import { formatMtime } from "../../lib/format";
@@ -34,11 +37,12 @@ type SortKey = "name" | "category" | "size" | "mtime";
 type SortDir = "asc" | "desc";
 
 interface Props {
+  iconsReady: boolean;
   entries: AppEntry[];
   allEntries: AppEntry[];
 }
 
-export function LibraryTable({ entries, allEntries }: Props) {
+export function LibraryTable({ entries, allEntries, iconsReady }: Props) {
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
   const [contextMenu, setContextMenu] = useState<
@@ -57,6 +61,9 @@ export function LibraryTable({ entries, allEntries }: Props) {
     estimateSize: () => ROW_HEIGHT,
     overscan: 8,
   });
+
+  const virtualRows = virtualizer.getVirtualItems();
+  useVisibleIcons(sorted, virtualizer.range?.startIndex ?? -1, virtualizer.range?.endIndex ?? -1, iconsReady);
 
   const openMenu = useCallback((e: React.MouseEvent, items: MenuItem[]) => {
     e.preventDefault();
@@ -94,7 +101,7 @@ export function LibraryTable({ entries, allEntries }: Props) {
             position: "relative",
           }}
         >
-          {virtualizer.getVirtualItems().map((vi) => {
+          {virtualRows.map((vi) => {
             const entry = sorted[vi.index];
             return (
               <div
@@ -215,8 +222,27 @@ function Row({
   const setEntries = useFlipperStore((s) => s.setAppEntries);
   const launchingPath = useFlipperStore((s) => s.appsLaunchingPath);
   const setLaunchingPath = useFlipperStore((s) => s.setAppsLaunchingPath);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
-  const icon = useFlipperStore((s) => s.appIcons[entry.path]);
+  const ble = useFlipperStore((s) => s.connectionKind === "ble");
+  const cached = useFlipperStore((s) => s.appIcons[entry.path]);
+  const icon = matchesIcon(entry, cached) ? cached : undefined;
+  const [loadingIcon, setLoadingIcon] = useState(false);
+  const loadLargeIcon = async () => {
+    if (!deviceUid || loadingIcon) return;
+    setLoadingIcon(true);
+    try {
+      const bytes = await appsReadIcon(entry.path, entry.size);
+      if (!isCurrent()) return;
+      const next = { icon: bytes, mtime: entry.mtime, size: entry.size, md5: entry.md5 };
+      useFlipperStore.getState().setAppIcon(entry.path, next);
+      await saveAppIcons(deviceUid, { [entry.path]: next });
+    } catch {
+      setError("Could not load or save this icon. Try again after rescanning.");
+    } finally {
+      setLoadingIcon(false);
+    }
+  };
 
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState("");
@@ -253,7 +279,7 @@ function Row({
         defaultPath: `${entry.name}.fap`,
         filters: [{ name: "Flipper app", extensions: ["fap"] }],
       });
-      if (!savePath) return;
+      if (!savePath || !isCurrent()) return;
       const b64 = await storageRead(entry.path);
       await writeFile(savePath, base64ToUint8Array(b64));
     } catch (e) {
@@ -321,7 +347,7 @@ function Row({
         cancelLabel: "Cancel",
       },
     );
-    if (!ok) return;
+    if (!ok || !isCurrent()) return;
     setBusy("delete");
     try {
       await storageDelete(entry.path, false);
@@ -362,7 +388,13 @@ function Row({
       onDragStart={handleDragStart}
       onContextMenu={handleContextMenu}
     >
-      <FapIcon bytes={icon?.icon} size={20} />
+      {!icon && deviceUid && entry.size > automaticIconLimit(ble) ? (
+        <button type="button" disabled={loadingIcon} onClick={loadLargeIcon}
+          title="Load icon by reading this large app" aria-label={`Load icon for ${entry.name}`}
+          className="text-secondary hover:text-accent disabled:opacity-40">
+          {loadingIcon ? "…" : <FapIcon bytes={null} size={20} />}
+        </button>
+      ) : <FapIcon bytes={icon?.icon} size={20} />}
       <div className="flex flex-col min-w-0">
         {renaming ? (
           <div className="flex items-center gap-1">

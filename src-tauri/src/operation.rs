@@ -24,6 +24,7 @@ pub enum OperationName {
     Firmware,
     Backup,
     RestorePreview,
+    RestoreApply,
     Export,
 }
 

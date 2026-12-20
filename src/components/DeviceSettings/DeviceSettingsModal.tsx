@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   FolderOpen,
@@ -8,6 +8,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useFlipperStore, type ActiveView } from "../../store/useFlipperStore";
 import { reboot, storageRead, storageWrite } from "../../lib/tauri";
 import { base64ToUint8Array, uint8ArrayToBase64 } from "../../lib/encoding";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
@@ -69,22 +70,45 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
     };
   }, [path]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !showRebootPrompt && pickerTarget == null) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, showRebootPrompt, pickerTarget]);
-
   const currentText = useMemo(() => {
     if (mode === "raw") return rawText;
     return serializeLines(lines, trailingNewline);
   }, [mode, rawText, lines, trailingNewline]);
 
   const dirty = originalText != null && currentText !== originalText;
+
+  const [owner] = useState(() => useFlipperStore.getState().deviceInfo?.hardware_uid);
+  const [openedIn] = useState(() => useFlipperStore.getState().session);
+  const session = useFlipperStore((s) => s.session);
+  const device = useFlipperStore((s) => s.deviceInfo);
+  const sameDevice = !!device && (session === openedIn || (!!owner && owner === device.hardware_uid));
+  const [discard, setDiscard] = useState<{ destination?: ActiveView } | null>(null);
+
+  const requestClose = useCallback((destination?: ActiveView) => {
+    if (saving || discard || pickerTarget || showRebootPrompt) return;
+    if (dirty) setDiscard({ destination });
+    else {
+      onClose();
+      if (destination) useFlipperStore.setState({ activeView: destination });
+    }
+  }, [dirty, saving, discard, pickerTarget, showRebootPrompt, onClose]);
+
+  useLayoutEffect(() => {
+    useFlipperStore.setState({ navigationGuard: requestClose });
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) requestClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      useFlipperStore.setState({ navigationGuard: null });
+    };
+  }, [requestClose]);
+
+  useEffect(() => {
+    setPickerTarget(null);
+    setShowRebootPrompt(false);
+  }, [session]);
 
   const updateLine = useCallback((idx: number, patch: Partial<Line>) => {
     setLines((prev) =>
@@ -117,13 +141,24 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
   }, []);
 
   const handleSave = useCallback(async () => {
+    const current = useFlipperStore.getState();
+    if (!sameDevice || session !== current.session || saving) return;
     setSaving(true);
     setError(null);
     try {
+      if (session !== openedIn) {
+        const latest = await storageRead(path);
+        if (!current.isCurrentSession()) return;
+        if (new TextDecoder().decode(base64ToUint8Array(latest)) !== originalText) {
+          setError("The file changed while disconnected. Copy your draft before reopening.");
+          return;
+        }
+      }
       const text = currentText;
       const bytes = new TextEncoder().encode(text);
       const b64 = uint8ArrayToBase64(bytes);
       await storageWrite(path, b64);
+      if (!current.isCurrentSession()) return;
       setOriginalText(text);
       setShowRebootPrompt(true);
     } catch (e) {
@@ -131,7 +166,7 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
     } finally {
       setSaving(false);
     }
-  }, [currentText, path]);
+  }, [currentText, path, originalText, session, openedIn, sameDevice, saving]);
 
   const handleReboot = useCallback(async () => {
     setShowRebootPrompt(false);
@@ -167,13 +202,13 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
     <>
       <div
         className="fixed inset-0 z-40 flex items-center justify-center bg-black/60"
-        onClick={onClose}
+        onClick={() => requestClose()}
       >
         <div
           className="bg-panel border border-border-subtle rounded-lg shadow-2xl w-full max-w-2xl mx-4 flex flex-col max-h-[85vh]"
           onClick={(e) => e.stopPropagation()}
         >
-          <header className="flex items-center gap-2 px-4 py-3 border-b border-border-subtle">
+          <header inert={saving} className="flex items-center gap-2 px-4 py-3 border-b border-border-subtle">
             <div className="flex flex-col min-w-0 flex-1">
               <h3 className="text-sm font-semibold text-primary truncate">
                 {path.split("/").pop()}
@@ -203,7 +238,7 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
               </button>
             </div>
             <button
-              onClick={onClose}
+              onClick={() => requestClose()}
               className="p-1 text-secondary hover:text-primary rounded hover:bg-elevated"
               title="Close"
             >
@@ -211,7 +246,7 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
             </button>
           </header>
 
-          <div className="flex-1 min-h-0 overflow-y-auto">
+          <div inert={saving} className="flex-1 min-h-0 overflow-y-auto">
             {loading ? (
               <div className="p-8 flex items-center justify-center gap-2 text-xs text-dim">
                 <Loader2 size={14} className="animate-spin" /> Loading…
@@ -252,7 +287,7 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
                           onChange={(next) => updateLineFromSchema(idx, next, schema)}
                           onRemove={() => removeRow(idx)}
                           onPick={(fieldId) =>
-                            setPickerTarget({ kind: "schema", idx, fieldId })
+                            sameDevice && setPickerTarget({ kind: "schema", idx, fieldId })
                           }
                         />
                       );
@@ -263,7 +298,7 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
                         line={line}
                         onChange={(patch) => updateLine(idx, patch)}
                         onRemove={() => removeRow(idx)}
-                        onPick={() => setPickerTarget({ kind: "generic", idx })}
+                        onPick={() => sameDevice && setPickerTarget({ kind: "generic", idx })}
                       />
                     );
                   })
@@ -278,6 +313,11 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
             )}
           </div>
 
+          {!sameDevice && (
+            <p className="px-4 py-2 text-xs text-warning">
+              Draft kept in memory. Reconnect the original device to save, or copy your edits.
+            </p>
+          )}
           {error && originalText != null && (
             <div className="mx-3 mb-2 p-2 flex items-start gap-2 bg-danger/10 border border-danger/30 rounded text-xs text-danger">
               <AlertTriangle size={13} className="mt-0.5 shrink-0" />
@@ -290,7 +330,7 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
               {dirty ? "Unsaved changes" : "No changes"}
             </span>
             <button
-              onClick={onClose}
+              onClick={() => requestClose()}
               disabled={saving}
               className="px-3 py-1.5 text-xs rounded bg-surface text-secondary hover:text-primary hover:bg-elevated disabled:opacity-40"
             >
@@ -298,7 +338,7 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
             </button>
             <button
               onClick={handleSave}
-              disabled={!dirty || saving || loading}
+              disabled={!dirty || saving || loading || !sameDevice}
               className="inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded font-medium bg-flipper text-black hover:bg-flipper/80 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {saving ? (
@@ -312,7 +352,21 @@ export function DeviceSettingsModal({ path, onClose }: Props) {
         </div>
       </div>
 
-      {pickerTarget != null && (
+      {discard && (
+        <ConfirmDialog
+          title="Discard unsaved changes?"
+          message="Your edits will be lost."
+          cancelLabel="Keep editing"
+          confirmLabel="Discard"
+          destructive
+          onCancel={() => setDiscard(null)}
+          onConfirm={() => {
+            onClose();
+            if (discard.destination) useFlipperStore.setState({ activeView: discard.destination });
+          }}
+        />
+      )}
+      {sameDevice && pickerTarget != null && (
         <FilePickerModal
           title="Pick a file"
           initialPath={pickerInitialPathFor(pickerTarget, lines, schema)}

@@ -4,6 +4,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { storageWrite, storageWriteFromLocal } from "../lib/tauri";
 import { uint8ArrayToBase64 } from "../lib/encoding";
+import { useFlipperStore } from "../store/useFlipperStore";
 import { basename } from "../lib/path";
 
 export interface UseLibraryDropOptions {
@@ -77,6 +78,7 @@ export function useLibraryDrop({
   onAfterUpload,
   kindLabel,
 }: UseLibraryDropOptions): UseLibraryDropResult {
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const [isDragOver, setIsDragOver] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
 
@@ -113,17 +115,18 @@ export function useLibraryDrop({
         for (const p of accepted) {
           const name = basename(p);
           const remotePath = `${rootPath}/${name}`;
+          if (!isCurrent()) return;
           await storageWriteFromLocal(remotePath, p);
           uploaded.push(remotePath);
         }
-        if (onAfterUpload) await onAfterUpload(uploaded);
+        if (isCurrent() && onAfterUpload) await onAfterUpload(uploaded);
       } catch (e) {
         setError(`Upload failed: ${(e as Error).message || String(e)}`);
       } finally {
         setUploadingCount(0);
       }
     },
-    [dotList, exts, isConnected, onAfterUpload, rootPath, setError],
+    [dotList, exts, isConnected, isCurrent, onAfterUpload, rootPath, setError],
   );
 
   const uploadFromDataTransfer = useCallback(
@@ -146,17 +149,18 @@ export function useLibraryDrop({
         for (const f of accepted) {
           const remotePath = `${rootPath}/${f.name}`;
           const buf = new Uint8Array(await f.arrayBuffer());
+          if (!isCurrent()) return;
           await storageWrite(remotePath, uint8ArrayToBase64(buf));
           uploaded.push(remotePath);
         }
-        if (onAfterUpload) await onAfterUpload(uploaded);
+        if (isCurrent() && onAfterUpload) await onAfterUpload(uploaded);
       } catch (e) {
         setError(`Upload failed: ${(e as Error).message || String(e)}`);
       } finally {
         setUploadingCount(0);
       }
     },
-    [dotList, exts, isConnected, onAfterUpload, rootPath, setError],
+    [dotList, exts, isConnected, isCurrent, onAfterUpload, rootPath, setError],
   );
 
   const dropZoneHandlers: DropZoneHandlers = {

@@ -229,3 +229,26 @@ test("button zoom survives restart, rejects out-of-range values and resets", asy
   }
   assert.equal((await repo.reset()).screenStream.controlZoom, 100);
 });
+
+test("3D Dashboard defaults on, preserves an opt-out across launches and resets to on", async () => {
+  const storage = new MemoryStorage();
+  const repo = new SettingsRepository(storage);
+  assert.equal((await repo.load()).appearance.dashboard3D, true);
+  await repo.update({ appearance: { dashboard3D: false } });
+  const reopened = new SettingsRepository(storage);
+  assert.equal((await reopened.load()).appearance.dashboard3D, false);
+  assert.equal((await reopened.reset()).appearance.dashboard3D, true);
+});
+
+test("older settings get the 3D default and imported preferences must be booleans", () => {
+  const doc = createSettingsDocument(createDefaultSettings());
+  delete doc.settings.appearance.dashboard3D;
+  delete doc.settings.screenStream.controlZoom;
+  assert.equal(decodeStoredSettings(doc).document.settings.appearance.dashboard3D, true);
+  assert.equal(parseImportedSettings(JSON.stringify(doc)).settings.appearance.dashboard3D, true);
+  doc.settings.appearance.dashboard3D = false;
+  assert.equal(parseImportedSettings(JSON.stringify(doc)).settings.appearance.dashboard3D, false);
+  doc.settings.appearance.dashboard3D = "false";
+  assert.throws(() => parseImportedSettings(JSON.stringify(doc)), /dashboard3D/);
+  assert.equal(decodeStoredSettings(doc).document.settings.appearance.dashboard3D, true);
+});

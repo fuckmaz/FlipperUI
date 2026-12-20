@@ -16,6 +16,7 @@ const NFC_ROOT = "/ext/nfc";
 
 export function NfcLibrary() {
   const isConnected = useFlipperStore((s) => s.isConnected);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
   const entries = useFlipperStore((s) => s.nfcEntries);
   const scanning = useFlipperStore((s) => s.nfcScanning);
@@ -79,8 +80,9 @@ export function NfcLibrary() {
           await updateSettings({ nfc: { excludedDirs: next } });
         },
       );
-      if (effective === null) return; // user closed the prescan modal
+      if (effective === null || !isCurrent()) return; // user closed the prescan modal
       const list = await nfcScan(NFC_ROOT, effective, entries, setProgress);
+      if (!isCurrent()) return;
       setEntries(list);
       if (deviceUid) {
         await saveNfcCache(deviceUid, list).catch(() => {});
@@ -97,6 +99,7 @@ export function NfcLibrary() {
     }
   }, [
     scanning,
+    isCurrent,
     setError,
     setScanning,
     setProgress,
@@ -123,7 +126,7 @@ export function NfcLibrary() {
       if (uploadedPaths.length === 0) return;
       try {
         const parsed = await nfcParsePaths(uploadedPaths);
-        if (parsed.length === 0) return;
+        if (!isCurrent() || parsed.length === 0) return;
         const current = useFlipperStore.getState().nfcEntries;
         const byPath = new Map(current.map((e) => [e.path, e]));
         for (const e of parsed) byPath.set(e.path, e);
@@ -137,7 +140,7 @@ export function NfcLibrary() {
         setError(`Couldn't parse uploaded files: ${(e as Error).message || String(e)}`);
       }
     },
-    [deviceUid, setEntries, setError],
+    [deviceUid, isCurrent, setEntries, setError],
   );
 
   const { isDragOver, uploadingCount, openFilePicker, dropZoneHandlers } =
@@ -159,6 +162,11 @@ export function NfcLibrary() {
   }, [entries]);
 
   const filtered = useMemo(() => {
+    // A global result identifies a single file even when names repeat.
+    if (query.startsWith("/")) {
+      const match = entries.find((e) => e.path === query);
+      if (match) return [match];
+    }
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (deviceTypeFilter && e.device_type !== deviceTypeFilter) return false;

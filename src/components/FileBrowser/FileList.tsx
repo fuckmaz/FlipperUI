@@ -360,8 +360,18 @@ export function FileList() {
     setFilter("");
     setSelectedNames(new Set());
     setPendingDelete(null);
+    setContextMenu(null);
+    setRenamingName("");
     timestampCache.clear();
   }, [currentPath]);
+
+  const injection = useFlipperStore((s) => s.librarySearchInjection);
+  useEffect(() => {
+    if (injection?.view !== "files") return;
+    setFilter(injection.query);
+    setSelectedNames(new Set([injection.query]));
+    useFlipperStore.getState().setLibrarySearchInjection(null);
+  }, [injection]);
 
   const handleSort = useCallback(
     (key: SortKey) => {

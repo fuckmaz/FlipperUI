@@ -33,9 +33,9 @@ export function ActionLog({ entries }: { entries: ReadonlyArray<GpioLogEntry> })
 function toneClass(text: string): string {
   switch (logStatusTone(text)) {
     case "success":
-      return "text-success";
+      return "text-[var(--gpio-signal)]";
     case "accent":
-      return "text-accent";
+      return "text-[var(--gpio-soft)]";
     default:
       return "text-secondary";
   }

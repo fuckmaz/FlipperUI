@@ -4,7 +4,8 @@ import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 import { Monitor, ZoomIn, ZoomOut, Camera, Circle, Square, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Check, Undo2, Maximize, Minimize, LockOpen } from "lucide-react";
-import { GIFEncoder, applyPalette } from "gifenc";
+import { PACKED_BYTES, SCREEN_W, SCREEN_H, unpack } from "./screenFrames";
+import { useGifRecorder } from "./useGifRecorder";
 import { screenStreamStart, screenStreamStop, screenUnlock, sendInputEvent } from "../../lib/tauri";
 import { commandErrorMessage } from "../../lib/commandError";
 import { base64ToUint8Array } from "../../lib/encoding";
@@ -17,26 +18,12 @@ import {
   type ScreenInputController,
 } from "./screenInput";
 
-const SCREEN_W = 128;
-const SCREEN_H = 64;
 const SCREEN_ASPECT = SCREEN_W / SCREEN_H;
 const SCREEN_FRAME_BORDER_PX = 5;
 const FULLSCREEN_PADDING_Y = 16;
 const FULLSCREEN_HEADER_ESTIMATE = 45;
 const FULLSCREEN_DPAD_ESTIMATE = 150;
 const WINDOW_CHROME_ESTIMATE = 30;
-
-// Hard cap on recording length. 60 s * ~30 fps ≈ 1800 frames; at 128×64 RGBA
-// that's ~58 MB in memory — above this the UI starts to feel it, and GIFs this
-// long are rarely useful anyway.
-const MAX_RECORD_MS = 60_000;
-
-// Two-color palette matching the on-screen render: dark segments and the
-// amber backlight. Keeping the GIF at 2 colors makes it tiny and sharp.
-const GIF_PALETTE: [number, number, number][] = [
-  [0x00, 0x00, 0x00],
-  [0xff, 0x83, 0x00],
-];
 
 // InputKey enum values from Flipper protobuf
 const KEY_UP = 0, KEY_DOWN = 1, KEY_RIGHT = 2, KEY_LEFT = 3, KEY_OK = 4, KEY_BACK = 5;
@@ -130,21 +117,19 @@ export function ScreenViewer() {
     const timer = window.setTimeout(() => setUnlockState("idle"), 1800);
     return () => window.clearTimeout(timer);
   }, [unlockState]);
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordElapsed, setRecordElapsed] = useState(0);
   const [fullscreenScreenSize, setFullscreenScreenSize] = useState<{
     width: number;
     height: number;
   } | null>(null);
 
-  // Ref (not state) so the frame listener sees updates without re-subscribing —
-  // re-subscribing would reset the stream. Frames collected here are encoded
-  // into a GIF when the user stops recording.
-  const recordingRef = useRef<{ frames: { rgba: Uint8Array; ts: number }[]; startedAt: number } | null>(null);
-
-  // Read on demand inside save handlers so the latest persisted dirs are used
-  // even if the user changes them while the viewer is open.
   const settingsRef = useRef<AppSettings | null>(null);
+  const latest = useRef<Uint8Array | null>(null);
+  const paintNow = useRef<(() => void) | null>(null);
+  const gifPath = useCallback(
+    () => joinDir(settingsRef.current?.screenStream.gifDir, "flipper-recording.gif"), [],
+  );
+  const gif = useGifRecorder(latest, gifPath);
+  const { isRecording, elapsed: recordElapsed, recording } = gif;
   const [controlZoom, setControlZoom] = useState(DEFAULT_SETTINGS.screenStream.controlZoom);
   const [zoomError, setZoomError] = useState(false);
   const pendingZoom = useRef<Promise<AppSettings> | null>(null);
@@ -258,6 +243,7 @@ export function ScreenViewer() {
   const saveScreenshot = useCallback(async () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    paintNow.current?.();
     const dataUrl = canvas.toDataURL("image/png");
     const b64 = dataUrl.replace(/^data:image\/png;base64,/, "");
     const bytes = base64ToUint8Array(b64);
@@ -268,53 +254,6 @@ export function ScreenViewer() {
     });
     if (path) await writeFile(path, bytes);
   }, []);
-
-  const startRecording = useCallback(() => {
-    recordingRef.current = { frames: [], startedAt: performance.now() };
-    setRecordElapsed(0);
-    setIsRecording(true);
-  }, []);
-
-  const stopRecording = useCallback(async () => {
-    const rec = recordingRef.current;
-    recordingRef.current = null;
-    setIsRecording(false);
-    if (!rec || rec.frames.length < 2) return;
-
-    const gif = GIFEncoder();
-    const frames = rec.frames;
-    for (let i = 0; i < frames.length; i++) {
-      const f = frames[i];
-      const next = frames[i + 1];
-      // GIF frame delays are in centiseconds; most viewers clamp anything
-      // under ~2cs back up to 10cs, so don't bother going lower.
-      const delayMs = next ? Math.max(20, Math.round(next.ts - f.ts)) : 100;
-      const indexed = applyPalette(f.rgba, GIF_PALETTE);
-      gif.writeFrame(indexed, SCREEN_W, SCREEN_H, { palette: GIF_PALETTE, delay: delayMs });
-    }
-    gif.finish();
-    const bytes = gif.bytes();
-
-    const path = await save({
-      defaultPath: joinDir(settingsRef.current?.screenStream.gifDir, "flipper-recording.gif"),
-      filters: [{ name: "GIF", extensions: ["gif"] }],
-    });
-    if (path) await writeFile(path, bytes);
-  }, []);
-
-  // Tick the elapsed timer while recording; also auto-stop at MAX_RECORD_MS so
-  // we never exceed the memory cap enforced in the frame listener.
-  useEffect(() => {
-    if (!isRecording) return;
-    const id = window.setInterval(() => {
-      const rec = recordingRef.current;
-      if (!rec) return;
-      const elapsed = performance.now() - rec.startedAt;
-      setRecordElapsed(elapsed);
-      if (elapsed >= MAX_RECORD_MS) stopRecording();
-    }, 250);
-    return () => window.clearInterval(id);
-  }, [isRecording, stopRecording]);
 
   // Serial wait-list for input events. Each call chains onto the previous so
   // only one `sendInputEvent` is in flight at a time. The input controller
@@ -346,34 +285,44 @@ export function ScreenViewer() {
     let unlisten: (() => void) | undefined;
     let mounted = true;
 
+    const ctx = canvasRef.current?.getContext("2d");
+    if (!ctx) {
+      setError("Could not initialize the screen canvas.");
+      return;
+    }
+    const image = ctx.createImageData(SCREEN_W, SCREEN_H);
+    const pixels = new Uint32Array(image.data.buffer);
+    let frameId: number | null = null;
+    let lastPainted: Uint8Array | null = null;
+    let previous = "";
+    const paint = () => {
+      const current = latest.current;
+      if (!current || !mounted || current === lastPainted || document.hidden) return;
+      unpack(current, pixels);
+      ctx.putImageData(image, 0, 0);
+      lastPainted = current;
+    };
+    const schedule = () => {
+      if (frameId !== null || document.hidden) return;
+      frameId = requestAnimationFrame(() => {
+        frameId = null;
+        paint();
+      });
+    };
+    paintNow.current = paint;
+    document.addEventListener("visibilitychange", schedule);
+
     (async () => {
       try {
-        // Listen for frames before starting the stream
         unlisten = await listen<string>("screen-frame", (event) => {
-          if (!mounted) return;
-          const canvas = canvasRef.current;
-          if (!canvas) return;
-
-          const ctx = canvas.getContext("2d");
-          if (!ctx) return;
-
-          // Decode base64 RGBA
+          if (!mounted || previous === event.payload) return;
           const bytes = base64ToUint8Array(event.payload);
-          const imageData = ctx.createImageData(SCREEN_W, SCREEN_H);
-          imageData.data.set(bytes);
-          ctx.putImageData(imageData, 0, 0);
-
-          // While recording, snapshot this frame. We copy bytes because the
-          // decoded buffer is reused per event and would otherwise mutate.
-          const rec = recordingRef.current;
-          if (rec) {
-            const now = performance.now();
-            if (now - rec.startedAt >= MAX_RECORD_MS) {
-              // Auto-stop at cap — handled below by stopRecording watcher.
-              return;
-            }
-            rec.frames.push({ rgba: new Uint8Array(bytes), ts: now });
-          }
+          if (bytes.length !== PACKED_BYTES) return;
+          previous = event.payload;
+          latest.current = bytes;
+          // Preserve recording timing independently of display coalescing.
+          recording.current?.append(bytes, performance.now());
+          schedule();
         });
 
         if (!mounted) {
@@ -390,9 +339,10 @@ export function ScreenViewer() {
     return () => {
       mounted = false;
       unlisten?.();
-      // Discard any in-progress recording on unmount — we won't have the UI
-      // around to prompt for a save path.
-      recordingRef.current = null;
+      if (frameId !== null) cancelAnimationFrame(frameId);
+      document.removeEventListener("visibilitychange", schedule);
+      latest.current = null;
+      paintNow.current = null;
       // Balance every pointer/keyboard PRESS before stopping the stream. The
       // release events are appended to the same promise chain, so teardown
       // cannot overtake them and leave a key held on the device.
@@ -400,7 +350,7 @@ export function ScreenViewer() {
       void screenStreamStop(inputChainRef.current).catch(() => {});
       setConnected(false);
     };
-  }, [inputController]);
+  }, [inputController, recording]);
 
   // Global keyboard shortcuts while the viewer is open, without requiring focus.
   // Skip if the user is typing in an input (e.g. the CLI) so text entry wins.
@@ -567,8 +517,8 @@ export function ScreenViewer() {
 
           {/* Prominent GIF record button */}
           <button
-            onClick={isRecording ? stopRecording : startRecording}
-            disabled={!connected}
+            onClick={isRecording ? gif.stop : gif.start}
+            disabled={!connected || gif.progress !== null || gif.saving || !!gif.retry}
             aria-label={isRecording ? "Stop recording" : "Record GIF"}
             title={isRecording ? "Stop recording" : "Record GIF"}
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
@@ -591,6 +541,18 @@ export function ScreenViewer() {
           </button>
         </div>
       </div>
+
+      {(gif.progress !== null || gif.failure || gif.retry) && (
+        <div role="status" className="flex items-center gap-3 px-3 py-2 text-xs bg-panel text-secondary">
+          <span className="flex-1 truncate">
+            {gif.progress !== null ? `Encoding GIF … ${gif.progress}%` : gif.failure || "GIF not saved"}
+          </span>
+          {gif.retry && <button className="text-accent" disabled={gif.saving} onClick={gif.retry}>Save again</button>}
+          <button disabled={gif.saving} onClick={gif.cancel} className="underline">
+            {gif.progress !== null ? "Cancel encoding" : gif.retry ? "Discard GIF" : "Dismiss"}
+          </button>
+        </div>
+      )}
 
       {unlockError && (
         <div role="alert" className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-danger bg-danger/10">

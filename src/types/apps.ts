@@ -27,6 +27,8 @@ export interface AppScanProgress {
  * mtime advances past this, the cached icon is invalidated.
  */
 export interface AppIconEntry {
+  size?: number;
+  md5?: string | null;
   icon: string | null;
   mtime: number | null;
 }

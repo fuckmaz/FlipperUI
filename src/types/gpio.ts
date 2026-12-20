@@ -14,15 +14,7 @@ export type GpioObservedMode = GpioMode | "other";
 export type GpioPull = "no" | "up" | "down";
 
 /** The 8 user-controllable GPIO pins exposed via RPC. */
-export type GpioPinName =
-  | "PC0"
-  | "PC1"
-  | "PC3"
-  | "PB2"
-  | "PB3"
-  | "PA4"
-  | "PA6"
-  | "PA7";
+export type GpioPinName = "PC0" | "PC1" | "PC3" | "PB2" | "PB3" | "PA4" | "PA6" | "PA7";
 
 /** All 8 RPC pin names as a runtime array, in proto enum order. */
 export const RPC_GPIO_PINS: readonly GpioPinName[] = [
@@ -50,46 +42,34 @@ export interface GpioSnapshot {
   otg: boolean;
 }
 
-// ── Physical header layout ──────────────────────────────────────────────────
-//
-// The Flipper Zero exposes an 18-pin GPIO header along the top edge. Pin
-// numbers run 1..18 top-to-bottom in a single column. Only the 8 entries with
-// `kind: "gpio"` are controllable via the RPC commands; the rest are listed
-// for context (power, ground, debug, i2c, 1wire) and the OTG pin (1) is
-// switched through `gpio_set_otg`.
-
-export type PinKind = "gpio" | "power" | "ground" | "debug" | "i2c" | "1wire";
-
-export interface HeaderPin {
-  /** Header pin number (1..18). */
+// Top view, infrared window on the left. Printed labels differ from RPC names.
+// https://docs.flipper.net/zero/gpio-and-modules
+export type HeaderPin = {
   number: number;
-  /** MCU / signal name as shown on the silkscreen. */
-  name: string;
-  /** Category — drives colour and whether the pin is controllable here. */
-  kind: PinKind;
-  /** Short alternate-function label (e.g. "SPI MOSI"). */
-  alt: string;
-  /** Free-form note shown in the info card for non-RPC pins. */
-  note?: string;
-}
+  label: string;
+  role: string;
+} & (
+  | { kind: "gpio"; name: GpioPinName }
+  | { kind: "power" | "ground" | "debug" | "uart" | "1wire"; name: string }
+);
 
 export const HEADER_PINS: readonly HeaderPin[] = [
-  { number: 1, name: "+5V", kind: "power", alt: "OTG-switchable", note: "5 V rail. Off by default — toggle via the OTG switch. Sources up to ~0.5 A from the battery." },
-  { number: 2, name: "PA7", kind: "gpio", alt: "SPI MOSI" },
-  { number: 3, name: "PA6", kind: "gpio", alt: "SPI MISO" },
-  { number: 4, name: "PA4", kind: "gpio", alt: "SPI CS" },
-  { number: 5, name: "PB3", kind: "gpio", alt: "SPI SCK" },
-  { number: 6, name: "PB2", kind: "gpio", alt: "—" },
-  { number: 7, name: "PC3", kind: "gpio", alt: "—" },
-  { number: 8, name: "PA14", kind: "debug", alt: "SWCLK", note: "ARM Serial-Wire debug clock. Reserved for the firmware debugger." },
-  { number: 9, name: "+3V3", kind: "power", alt: "always on", note: "3.3 V rail — always live. Powers expansion boards." },
-  { number: 10, name: "PA13", kind: "debug", alt: "SWDIO", note: "ARM Serial-Wire debug data line. Reserved for the firmware debugger." },
-  { number: 11, name: "GND", kind: "ground", alt: "—", note: "Common ground." },
-  { number: 12, name: "PB6", kind: "i2c", alt: "SCL", note: "I²C clock — owned by the firmware. Not exposed via RPC." },
-  { number: 13, name: "PB7", kind: "i2c", alt: "SDA", note: "I²C data — owned by the firmware. Not exposed via RPC." },
-  { number: 14, name: "PC1", kind: "gpio", alt: "USART1 TX" },
-  { number: 15, name: "PC0", kind: "gpio", alt: "USART1 RX" },
-  { number: 16, name: "PB14", kind: "1wire", alt: "1-Wire", note: "1-Wire data line — owned by the firmware." },
-  { number: 17, name: "GND", kind: "ground", alt: "—", note: "Common ground." },
-  { number: 18, name: "GND", kind: "ground", alt: "—", note: "Common ground." },
-] as const;
+  { number: 1, label: "5V", name: "5V", kind: "power", role: "OTG power" },
+  { number: 2, label: "A7", name: "PA7", kind: "gpio", role: "SPI1 MOSI" },
+  { number: 3, label: "A6", name: "PA6", kind: "gpio", role: "SPI1 MISO" },
+  { number: 4, label: "A4", name: "PA4", kind: "gpio", role: "SPI1 CS" },
+  { number: 5, label: "B3", name: "PB3", kind: "gpio", role: "SPI1 SCK" },
+  { number: 6, label: "B2", name: "PB2", kind: "gpio", role: "GPIO · alternate SPI1 CS" },
+  { number: 7, label: "C3", name: "PC3", kind: "gpio", role: "General purpose" },
+  { number: 8, label: "GND", name: "GND", kind: "ground", role: "Common ground" },
+  { number: 9, label: "3V3", name: "3V3", kind: "power", role: "3.3 V rail" },
+  { number: 10, label: "SWC", name: "PA14", kind: "debug", role: "SWD clock" },
+  { number: 11, label: "GND", name: "GND", kind: "ground", role: "Common ground" },
+  { number: 12, label: "SIO", name: "PA13", kind: "debug", role: "SWD data" },
+  { number: 13, label: "TX", name: "PB6", kind: "uart", role: "USART1 TX" },
+  { number: 14, label: "RX", name: "PB7", kind: "uart", role: "USART1 RX" },
+  { number: 15, label: "C1", name: "PC1", kind: "gpio", role: "LPUART1 TX" },
+  { number: 16, label: "C0", name: "PC0", kind: "gpio", role: "LPUART1 RX" },
+  { number: 17, label: "1W", name: "PB14", kind: "1wire", role: "1-Wire data" },
+  { number: 18, label: "GND", name: "GND", kind: "ground", role: "Common ground" },
+];

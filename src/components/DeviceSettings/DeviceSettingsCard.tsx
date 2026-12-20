@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Settings as SettingsIcon, RefreshCw } from "lucide-react";
 import { storageList } from "../../lib/tauri";
 import { useFlipperStore } from "../../store/useFlipperStore";
 import type { FileEntry } from "../../types/flipper";
 import { Spinner } from "../ui/Spinner";
-import { DeviceSettingsModal } from "./DeviceSettingsModal";
+
+const DeviceSettingsModal = lazy(() =>
+  import("./DeviceSettingsModal").then((m) => ({ default: m.DeviceSettingsModal })),
+);
 
 const INT_PATH = "/int";
 // Anything bigger than this we treat as "probably not a settings file" — keeps
@@ -18,6 +21,7 @@ interface SettingsFile {
 }
 
 export function DeviceSettingsCard() {
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const isConnected = useFlipperStore((s) => s.isConnected);
   const [files, setFiles] = useState<SettingsFile[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -29,6 +33,7 @@ export function DeviceSettingsCard() {
       setFiles(null);
       return;
     }
+    setFiles(null);
     setLoading(true);
     setError(null);
     try {
@@ -39,14 +44,15 @@ export function DeviceSettingsCard() {
         size: e.size,
       }));
       viable.sort((a, b) => a.name.localeCompare(b.name));
-      setFiles(viable);
+      if (isCurrent()) setFiles(viable);
     } catch (e) {
+      if (!isCurrent()) return;
       setFiles([]);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [isConnected]);
+  }, [isConnected, isCurrent]);
 
   useEffect(() => {
     void refresh();
@@ -104,10 +110,9 @@ export function DeviceSettingsCard() {
         </div>
       </section>
       {openPath && (
-        <DeviceSettingsModal
-          path={openPath}
-          onClose={() => setOpenPath(null)}
-        />
+        <Suspense fallback={<div role="status" className="fixed inset-0 z-40 grid place-items-center bg-black/60 text-xs text-primary">Loading settings…</div>}>
+          <DeviceSettingsModal path={openPath} onClose={() => setOpenPath(null)} />
+        </Suspense>
       )}
     </>
   );

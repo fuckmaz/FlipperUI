@@ -7,7 +7,6 @@ use tauri::{AppHandle, Emitter, State};
 use crate::commands::client::{connection_handle, map_actor_error};
 use crate::error::{FlipperError, Result};
 use crate::flipper::connection_actor::ConnectionState;
-use crate::flipper::gui;
 use crate::pb::main::Content;
 use crate::state::AppState;
 
@@ -99,25 +98,45 @@ fn next_screen_generation(generation: &std::sync::atomic::AtomicU64) -> u64 {
     }
 }
 
+const PACKED_SCREEN_BYTES: usize = 128 * 64 / 8;
+
+fn pack_changed_frame(data: &[u8], last: &mut Vec<u8>) -> Option<String> {
+    if data.len() != PACKED_SCREEN_BYTES || data == last.as_slice() {
+        return None;
+    }
+    last.clear();
+    last.extend_from_slice(data);
+    Some(base64::engine::general_purpose::STANDARD.encode(data))
+}
+
 async fn forward_screen_frames(
     mut frames: tokio::sync::watch::Receiver<Option<crate::pb::Main>>,
     app: AppHandle,
     active_generation: Arc<std::sync::atomic::AtomicU64>,
     expected_generation: u64,
 ) {
+    let mut last = Vec::with_capacity(PACKED_SCREEN_BYTES);
     while frames.changed().await.is_ok() {
         if active_generation.load(Ordering::Acquire) != expected_generation {
             break;
         }
-        let Some(message) = frames.borrow_and_update().clone() else {
-            continue;
+        let encoded = {
+            let latest = frames.borrow_and_update();
+            let Some(Content::GuiScreenFrame(frame)) =
+                latest.as_ref().and_then(|message| message.content.as_ref())
+            else {
+                continue;
+            };
+            pack_changed_frame(&frame.data, &mut last)
         };
-        let Some(Content::GuiScreenFrame(frame)) = message.content else {
-            continue;
-        };
-        let rgba = gui::xbm_to_rgba(&frame.data, 0x000000, 0xFF8300);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(rgba);
-        let _ = app.emit("screen-frame", encoded);
+        if let Some(payload) = encoded {
+            if active_generation.load(Ordering::Acquire) != expected_generation {
+                break;
+            }
+            if app.emit("screen-frame", payload).is_err() {
+                last.clear();
+            }
+        }
     }
 }
 
@@ -134,6 +153,22 @@ mod tests {
     use crate::flipper::transport::{Transport, TransportKind};
     use crate::pb;
     use crate::pb::main::Content;
+
+    #[test]
+    fn screen_ipc_preserves_packed_bytes_and_suppresses_repeats() {
+        use base64::Engine;
+        let mut previous = Vec::new();
+        let data = [0x81; super::PACKED_SCREEN_BYTES];
+        let payload = super::pack_changed_frame(&data, &mut previous).unwrap();
+        assert_eq!(payload.len(), 1368);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        assert_eq!(decoded, data);
+        assert!(super::pack_changed_frame(&data, &mut previous).is_none());
+        assert!(super::pack_changed_frame(&data[..8], &mut previous).is_none());
+        assert!(super::pack_changed_frame(&[0; 1024], &mut previous).is_some());
+    }
 
     struct RecordingTransport {
         writes: Arc<Mutex<Vec<u8>>>,

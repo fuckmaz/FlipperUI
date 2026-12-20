@@ -197,6 +197,7 @@ function Row({
   const setError = useFlipperStore((s) => s.setSubghzError);
   const setEntries = useFlipperStore((s) => s.setSubghzEntries);
   const setFavorites = useFlipperStore((s) => s.setSubghzFavorites);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
 
   const [renaming, setRenaming] = useState(false);
@@ -302,6 +303,7 @@ function Row({
       // File content is identical — read the source, write to the new path,
       // and mirror the parsed metadata in-memory so we don't need a re-scan.
       const b64 = await storageRead(entry.path);
+      if (!isCurrent()) return;
       await storageWrite(newPath, b64);
       const duplicate: SubGhzEntry = {
         ...entry,
@@ -324,7 +326,7 @@ function Row({
       okLabel: "Delete",
       cancelLabel: "Cancel",
     });
-    if (!ok) return;
+    if (!ok || !isCurrent()) return;
     setBusy("delete");
     try {
       await storageDelete(entry.path, false);

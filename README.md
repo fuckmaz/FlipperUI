@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.4.7-FF8300">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.5.0-FF8300">
   <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
   <img alt="Tauri" src="https://img.shields.io/badge/Tauri-v2-24C8DB">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-backend-B7410E">
@@ -28,7 +28,7 @@ FlipperUI is built for people who use their Flipper Zero often and want a deskto
 > FlipperUI is pre-release software. The app is actively evolving and is currently tested most heavily on macOS.
 
 <p align="center">
-  <img src="public/FlipperUI_v0.4.0_Dashboard.png" alt="FlipperUI v0.4.0 dashboard" width="900">
+  <img src="docs/images/FlipperUI_v0.4.0_Dashboard.png" alt="FlipperUI v0.4.0 dashboard" width="900">
 </p>
 
 ## Highlights
@@ -39,20 +39,22 @@ FlipperUI is built for people who use their Flipper Zero often and want a deskto
 - **App library** for `.fap` files, including recursive app scans, categories, embedded icon extraction, drag-and-drop install, and launch/exit support.
 - **Live screen viewer** with real-time 128x64 display mirroring, keyboard/D-pad input, screenshots and built-in GIF recording.
 - **Serial CLI terminal** with streaming output, command history.
-- **Dashboard and search tools** with device stats, library counts, global search, and a GUI for flipper settings normally only changable in an editor.
+- **Interactive Dashboard** with a rotatable 3D Flipper, device stats, library counts, and backup and restore. Choose Ivory, Black, or Transparent in the expanded view.
+- **GPIO Watch bench** with live readings at the physical pin positions and a history for up to three inputs.
 - **Desktop integration** with tray/menubar controls, OS notifications, app settings, and developer diagnostics for inspecting protobuf traffic.
 
 ## Feature Tour
 
 | Area | What it does |
 | --- | --- |
-| Dashboard | Shows connected device, firmware, battery, SD usage, `/int` usage, and library counts. |
+| Dashboard | Drag or use the arrow keys to rotate the Flipper. Double-click or press Home to return to the front. Check battery and storage, back up files, and review changes before restoring. |
+| GPIO | Select a pin on the device, configure its mode, and watch input values over time. |
 | File Explorer | Browse, upload, download, rename, delete, create folders, and extract tar archives on the Flipper. |
 | Libraries | Index and search Sub-GHz, Infrared, NFC, RFID, BadUSB, and Apps with parsed file-specific metadata. |
 | Screen | Mirror the Flipper screen, capture PNG screenshots, and record GIFs. Use **−** and **+** at the bottom right to resize the navigation buttons independently of screen zoom. |
 | Terminal | Use the Flipper CLI over USB from inside the app. |
 | Search | Find indexed library items and files in the current directory without switching views manually. |
-| Settings | Configure scan exclusions, extra app roots, tray behavior, notifications, and diagnostics. |
+| Settings | Turn off **Appearance → 3D dashboard device (Preview)** to use the original picture. Configure scan exclusions, app roots, tray behavior, notifications, and diagnostics. |
 
 ## Install
 

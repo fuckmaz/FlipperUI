@@ -675,7 +675,7 @@ pub fn storage_tar_extract(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::flipper::framing::read_varint;
     use crate::flipper::transport::{Transport, TransportKind};
@@ -685,7 +685,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    struct RecordingTransport {
+    pub(crate) struct RecordingTransport {
         kind: TransportKind,
         writes: Arc<Mutex<Vec<u8>>>,
         reads: VecDeque<u8>,
@@ -697,7 +697,7 @@ mod tests {
             Self::with_responses(kind, vec![Self::ok_response(response_command_id)])
         }
 
-        fn with_responses(
+        pub(crate) fn with_responses(
             kind: TransportKind,
             responses: Vec<pb::Main>,
         ) -> (Self, Arc<Mutex<Vec<u8>>>) {
@@ -720,7 +720,7 @@ mod tests {
             )
         }
 
-        fn ok_response(response_command_id: u32) -> pb::Main {
+        pub(crate) fn ok_response(response_command_id: u32) -> pb::Main {
             pb::Main {
                 command_id: response_command_id,
                 command_status: 0,
@@ -729,7 +729,7 @@ mod tests {
             }
         }
 
-        fn stat_response(response_command_id: u32, size: u32) -> pb::Main {
+        pub(crate) fn stat_response(response_command_id: u32, size: u32) -> pb::Main {
             pb::Main {
                 command_id: response_command_id,
                 command_status: 0,
@@ -746,7 +746,11 @@ mod tests {
             }
         }
 
-        fn read_response(response_command_id: u32, data: Vec<u8>, has_next: bool) -> pb::Main {
+        pub(crate) fn read_response(
+            response_command_id: u32,
+            data: Vec<u8>,
+            has_next: bool,
+        ) -> pb::Main {
             pb::Main {
                 command_id: response_command_id,
                 command_status: 0,
@@ -857,7 +861,7 @@ mod tests {
         out
     }
 
-    fn decode_written_messages(bytes: &[u8]) -> Vec<pb::Main> {
+    pub(crate) fn decode_written_messages(bytes: &[u8]) -> Vec<pb::Main> {
         struct CursorTransport {
             bytes: VecDeque<u8>,
         }

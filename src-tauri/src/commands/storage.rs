@@ -7,10 +7,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
 
 use crate::commands::client::{
-    connection_handle, execute_connection, retire_connection_owner, with_connection,
+    connection_handle, disconnect_failed_batch, execute_connection, with_connection,
 };
 use crate::commands::path::{validate_path, DevicePath};
 use crate::error::{FlipperError, Result};
@@ -20,7 +20,6 @@ use crate::flipper::storage;
 use crate::operation::{require_cancelled, CommitOutcome, OperationName, ProgressTracker};
 use crate::pb_storage;
 use crate::state::AppState;
-use crate::sync::recover_lock;
 
 fn join_remote(dir: &str, name: &str) -> Result<String> {
     library_walk::join_path(dir, name)
@@ -587,15 +586,7 @@ pub async fn storage_delete_many(
 
     if let Some(reason) = result.stopped_reason.as_ref() {
         tracing::warn!("tearing down connection after delete batch failure: {reason}");
-        let lifecycle = Arc::clone(&state.connection_lifecycle);
-        let _lifecycle = lifecycle.lock().await;
-        if retire_connection_owner(&owner, &handle) {
-            let _ = handle.shutdown().await;
-            if let Some(cancel) = recover_lock(&state.ble_cancel_tx, "ble-cancel-slot").take() {
-                let _ = cancel.send(());
-            }
-            let _ = app.emit("flipper-disconnected", reason);
-        }
+        disconnect_failed_batch(&state, &handle, &app, reason).await;
     }
     Ok(result)
 }

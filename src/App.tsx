@@ -1,20 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { connectBleDevice } from "./lib/tauri";
 import { DevicePanel } from "./components/DevicePanel/DevicePanel";
-import { FileBrowser } from "./components/FileBrowser/FileBrowser";
-import { CliPanel } from "./components/CliPanel/CliPanel";
-import { ScreenViewer } from "./components/ScreenViewer/ScreenViewer";
-import { SettingsPane } from "./components/Settings/SettingsPane";
-import { SubGhzLibrary } from "./components/SubGhzLibrary/SubGhzLibrary";
-import { InfraredLibrary } from "./components/InfraredLibrary/InfraredLibrary";
-import { NfcLibrary } from "./components/NfcLibrary/NfcLibrary";
-import { RfidLibrary } from "./components/RfidLibrary/RfidLibrary";
-import { BadUsbLibrary } from "./components/BadUsbLibrary/BadUsbLibrary";
-import { AppLibrary } from "./components/AppLibrary/AppLibrary";
-import { GpioView } from "./components/Gpio/GpioView";
-import { DeviceInfoView } from "./components/DeviceInfo/DeviceInfoView";
 import { Dashboard } from "./components/Dashboard/Dashboard";
 import { CommandPalette } from "./components/CommandPalette/CommandPalette";
 import { SideRail } from "./components/Nav/SideRail";
@@ -32,6 +20,48 @@ import { resolveFeatureAvailability } from "./lib/capabilities";
 import type { DeviceCapabilities } from "./types/flipper";
 import { deviceTelemetry } from "./lib/deviceTelemetry";
 
+// Separate navigation from Suspense's fallback throttle. Two quickly opened
+// lazy panes otherwise leave the second pane waiting about 300 ms after load.
+function loadPane(load: () => Promise<ComponentType>) {
+  let cached: ComponentType | undefined;
+  return function Pane() {
+    const [View, setView] = useState(() => cached);
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+      if (View || failed) return;
+      let active = true;
+      load().then((component) => {
+        cached = component;
+        if (active) setView(() => component);
+      }, () => {
+        if (active) setFailed(true);
+      });
+      return () => { active = false; };
+    }, [View, failed]);
+    if (View) return <View />;
+    return (
+      <div role="status" className="m-auto text-xs text-secondary">
+        {failed ? (
+          <>Could not open this view. <button className="underline" onClick={() => setFailed(false)}>Retry</button></>
+        ) : "Opening view…"}
+      </div>
+    );
+  };
+}
+
+const FileBrowser = loadPane(() => import("./components/FileBrowser/FileBrowser").then((m) => m.FileBrowser));
+const CliPanel = loadPane(() => import("./components/CliPanel/CliPanel").then((m) => m.CliPanel));
+const ScreenViewer = loadPane(() => import("./components/ScreenViewer/ScreenViewer").then((m) => m.ScreenViewer));
+const SettingsPane = loadPane(() => import("./components/Settings/SettingsPane").then((m) => m.SettingsPane));
+const SubGhzLibrary = loadPane(() => import("./components/SubGhzLibrary/SubGhzLibrary").then((m) => m.SubGhzLibrary));
+const InfraredLibrary = loadPane(() => import("./components/InfraredLibrary/InfraredLibrary").then((m) => m.InfraredLibrary));
+const NfcLibrary = loadPane(() => import("./components/NfcLibrary/NfcLibrary").then((m) => m.NfcLibrary));
+const RfidLibrary = loadPane(() => import("./components/RfidLibrary/RfidLibrary").then((m) => m.RfidLibrary));
+const BadUsbLibrary = loadPane(() => import("./components/BadUsbLibrary/BadUsbLibrary").then((m) => m.BadUsbLibrary));
+const AppLibrary = loadPane(() => import("./components/AppLibrary/AppLibrary").then((m) => m.AppLibrary));
+const GpioView = loadPane(() => import("./components/Gpio/GpioView").then((m) => m.GpioView));
+const DeviceInfoView = loadPane(() => import("./components/DeviceInfo/DeviceInfoView").then((m) => m.DeviceInfoView));
+
 export default function App() {
   const activeView = useFlipperStore((s) => s.activeView);
   const setActiveView = useFlipperStore((s) => s.setActiveView);
@@ -40,6 +70,8 @@ export default function App() {
   const setConnected = useFlipperStore((s) => s.setConnected);
   const setError = useFlipperStore((s) => s.setError);
 
+  const session = useFlipperStore((s) => s.session);
+  const owner = useFlipperStore((s) => s.libraryOwner);
   usePreloadLibraries();
 
   // One app-lifetime owner drives all low-frequency device telemetry. Views
@@ -230,7 +262,16 @@ export default function App() {
       <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
         <DevicePanel />
         <ErrorBanner />
-        <ActivePane activeView={activeView} isConnected={isConnected} />
+        {!isConnected && owner && (
+          <div className="shrink-0 truncate px-3 py-1 bg-panel text-xs text-secondary">
+            Offline libraries · {owner}
+          </div>
+        )}
+        <ActivePane
+          key={activeView === "dashboard" || activeView === "settings" ? activeView : activeView + session}
+          activeView={activeView}
+          isConnected={isConnected}
+        />
       </div>
       <CommandPalette />
       <AppUpdateNotice />

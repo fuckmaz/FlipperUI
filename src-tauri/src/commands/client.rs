@@ -127,6 +127,28 @@ pub(crate) fn retire_connection_owner(
     }
 }
 
+/// Retire the exact connection used by a batch while keeping its partial
+/// results available to the caller.
+pub(crate) async fn disconnect_failed_batch(
+    state: &crate::state::AppState,
+    handle: &ConnectionHandle,
+    app: &tauri::AppHandle,
+    reason: &str,
+) {
+    use tauri::Emitter;
+
+    let _lifecycle = state.connection_lifecycle.lock().await;
+    if retire_connection_owner(&state.connection_owner, handle) {
+        let _ = handle.shutdown().await;
+        if let Some(cancel) =
+            crate::sync::recover_lock(&state.ble_cancel_tx, "ble-cancel-slot").take()
+        {
+            let _ = cancel.send(());
+        }
+        let _ = app.emit("flipper-disconnected", reason);
+    }
+}
+
 /// Execute one operation through a previously captured actor identity.
 /// Keeping that identity lets lifecycle-sensitive callers retire only the
 /// connection on which their operation actually ran.

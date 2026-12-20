@@ -20,6 +20,7 @@ const SUBGHZ_ROOT = "/ext/subghz";
 
 export function SubGhzLibrary() {
   const isConnected = useFlipperStore((s) => s.isConnected);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
   const entries = useFlipperStore((s) => s.subghzEntries);
   const scanning = useFlipperStore((s) => s.subghzScanning);
@@ -58,6 +59,7 @@ export function SubGhzLibrary() {
   useEffect(() => {
     if (injection && injection.view === "subghz") {
       setQuery(injection.query);
+      setStarredOnly(false);
       setProtocolFilter(null);
       clearInjection(null);
     }
@@ -95,7 +97,7 @@ export function SubGhzLibrary() {
           await updateSettings({ subghz: { excludedDirs: next } });
         },
       );
-      if (effective === null) return; // user closed the prescan modal
+      if (effective === null || !isCurrent()) return; // user closed the prescan modal
       // Feed the current in-memory list (which was hydrated from disk) as
       // the cache hint — Rust skips reading any file whose mtime matches.
       const list = await subghzScan(
@@ -104,6 +106,7 @@ export function SubGhzLibrary() {
         entries,
         setProgress,
       );
+      if (!isCurrent()) return;
       setEntries(list);
       if (deviceUid) {
         const cache = await saveSubghzCache(deviceUid, list).catch(() => null);
@@ -137,12 +140,17 @@ export function SubGhzLibrary() {
   const favSet = useMemo(() => new Set(favorites), [favorites]);
 
   const filtered = useMemo(() => {
+    // A global result identifies a single file even when names repeat.
+    if (query.startsWith("/")) {
+      const match = entries.find((e) => e.path === query);
+      if (match) return [match];
+    }
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (starredOnly && !favSet.has(subghzFavoriteIdentity(e))) return false;
       if (protocolFilter && e.protocol !== protocolFilter) return false;
       if (!q) return true;
-      const haystack = [e.name, e.protocol, e.preset, e.key, e.modulation]
+      const haystack = [e.name, e.path, e.protocol, e.preset, e.key, e.modulation]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();

@@ -1,3 +1,4 @@
+import { matchesIcon } from "./iconQueue";
 import type { AppEntry, AppIconEntry } from "../types/apps";
 import {
   libraryCacheRepository,
@@ -30,7 +31,15 @@ export async function saveAppIcons(
   icons: Record<string, AppIconEntry>,
 ): Promise<void> {
   await libraryCacheRepository.mutate(uid, "apps", (current) => ({
-    cache: current ? { ...current, icons } : null,
+    cache: current ? {
+      ...current,
+      icons: {
+        ...current.icons,
+        ...Object.fromEntries(current.entries
+          .filter((file) => matchesIcon(file, icons[file.path]))
+          .map(({ path }) => [path, icons[path]])),
+      },
+    } : null,
     result: undefined,
   }));
 }

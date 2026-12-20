@@ -5,6 +5,7 @@ export interface DeviceTelemetrySnapshot {
   power: Record<string, string> | null;
   storage: StorageInfo | null;
   internalBytes: number | null;
+  internalSampledAt: number | null;
   latency: number | null;
   deviceInfo: Record<string, string> | null;
   refreshedAt: number | null;
@@ -56,6 +57,7 @@ function emptySnapshot(connectionKey: string | null): DeviceTelemetrySnapshot {
     power: null,
     storage: null,
     internalBytes: null,
+    internalSampledAt: null,
     latency: null,
     deviceInfo: null,
     refreshedAt: null,
@@ -85,6 +87,7 @@ export class DeviceTelemetryService {
   private pingTimer: unknown = null;
   private drainPromise: Promise<void> | null = null;
   private refreshPending = false;
+  private internalVersion = 0;
   private detailsPending = false;
   private pingPending = false;
 
@@ -126,7 +129,15 @@ export class DeviceTelemetryService {
     if (connectionKey && this.visible) this.arm();
   }
 
-  refresh(includeDeviceInfo = false): Promise<void> {
+  invalidateInternal(): void {
+    this.internalVersion++;
+    if (this.snapshot.internalSampledAt !== null) {
+      this.publish({ ...this.snapshot, internalBytes: null, internalSampledAt: null });
+    }
+  }
+
+  refresh(includeDeviceInfo = false, forceInternal = false): Promise<void> {
+    if (forceInternal) this.invalidateInternal();
     if (!this.snapshot.connectionKey || !this.visible) return Promise.resolve();
     this.refreshPending = true;
     this.detailsPending ||= includeDeviceInfo;
@@ -207,18 +218,31 @@ export class DeviceTelemetryService {
     const errors = { ...base.errors };
     const power = await this.read("power", () => this.readers.powerInfo(), errors);
     if (!this.isCurrent(generation)) return;
+    this.publish({ ...this.snapshot, power, errors: { ...errors } });
     const storage = await this.read(
       "storage",
       () => this.readers.storageInfo("/ext"),
       errors,
     );
     if (!this.isCurrent(generation)) return;
-    const internalBytes = await this.read(
-      "internal",
-      () => this.readers.storageDu("/int"),
-      errors,
-    );
-    if (!this.isCurrent(generation)) return;
+    this.publish({ ...this.snapshot, storage, errors: { ...errors } });
+    if (this.snapshot.internalSampledAt === null) {
+      const version = this.internalVersion;
+      const internalBytes = await this.read(
+        "internal",
+        () => this.readers.storageDu("/int"),
+        errors,
+      );
+      if (!this.isCurrent(generation)) return;
+      if (version === this.internalVersion) {
+        this.publish({
+          ...this.snapshot,
+          internalBytes,
+          internalSampledAt: this.scheduler.now(),
+          errors: { ...errors },
+        });
+      }
+    }
     const deviceInfo = includeDeviceInfo
       ? await this.read("deviceInfo", () => this.readers.deviceInfoAll(), errors)
       : base.deviceInfo;
@@ -226,9 +250,6 @@ export class DeviceTelemetryService {
 
     this.publish({
       ...this.snapshot,
-      power,
-      storage,
-      internalBytes,
       deviceInfo,
       refreshedAt: this.scheduler.now(),
       loading: false,

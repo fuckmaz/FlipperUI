@@ -24,6 +24,8 @@ function formatBytes(bytes: number): string {
 }
 
 export function DevicePanel() {
+  const session = useFlipperStore((s) => s.session);
+  const isCurrentSession = useFlipperStore((s) => s.isCurrentSession);
   const ports = useFlipperStore((s) => s.ports);
   const selectedPort = useFlipperStore((s) => s.selectedPort);
   const deviceInfo = useFlipperStore((s) => s.deviceInfo);
@@ -121,13 +123,29 @@ export function DevicePanel() {
     }
   };
 
-  // Poll for port changes every 2 seconds + auto-connect
+  // Keep the short cadence for active USB sessions and reconnects. A quiet
+  // picker backs off and wakes immediately on focus or a foreground change.
   useEffect(() => {
     if (!settingsHydrated) return;
+    let disposed = false;
+    let pending = false;
+    let stable = 0;
+    let timer: number | undefined;
     const poll = async () => {
+      if (disposed || pending) return;
+      window.clearTimeout(timer);
+      pending = true;
       try {
         const p = await listPorts();
-        setPorts(p);
+        if (disposed) return;
+        const last = useFlipperStore.getState().ports;
+        const unchanged = p.length === last.length && p.every((item, index) => {
+          const prev = last[index];
+          return item.name === prev.name && item.is_flipper === prev.is_flipper &&
+            item.vid === prev.vid && item.pid === prev.pid && item.manufacturer === prev.manufacturer;
+        });
+        stable = unchanged ? stable + 1 : 0;
+        if (!unchanged) setPorts(p);
 
         const state = useFlipperStore.getState();
         const flipper = p.find((x) => x.is_flipper);
@@ -204,18 +222,40 @@ export function DevicePanel() {
           const stillPresent = p.some((x) => x.name === state.selectedPort);
           if (!stillPresent) {
             try { await disconnect(); } catch { /* ignore */ }
-            setConnected(null);
+            if (state.isCurrentSession()) setConnected(null);
             // userDisconnected stays false so we auto-reconnect when it returns
           }
         }
       } catch {
-        // Ignore poll errors
+        stable = 0;
+      } finally {
+        pending = false;
+        if (!disposed) {
+          const current = useFlipperStore.getState();
+          const watchUsb = current.connectionKind === "serial" ||
+            (transport === "usb" && (autoReconnect || userDisconnected));
+          const delay = watchUsb ? 2000 : document.hidden || transport === "ble"
+            ? 15000 : Math.min(6000, 2000 * Math.max(1, stable));
+          timer = window.setTimeout(poll, delay);
+        }
       }
     };
-    poll();
-    const id = setInterval(poll, 2000);
-    return () => clearInterval(id);
-  }, [setPorts, setSelectedPort, setConnecting, setConnected, setError, userDisconnected, transport, settingsHydrated, autoReconnect]);
+    const wake = () => {
+      if (!document.hidden) {
+        stable = 0;
+        void poll();
+      }
+    };
+    void poll();
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [setPorts, setSelectedPort, setConnecting, setConnected, setError, userDisconnected, transport, settingsHydrated, autoReconnect, isConnected]);
 
   // Mirror device state into the system-tray flyout menu so users see
   // connection status + battery without opening the window. The tray rebuilds
@@ -276,7 +316,7 @@ export function DevicePanel() {
     } catch {
       // Ignore disconnect errors
     }
-    setConnected(null);
+    if (isCurrentSession()) setConnected(null);
   };
 
   const handleReboot = async () => {
@@ -286,7 +326,7 @@ export function DevicePanel() {
     } catch {
       // Expected — device disconnects immediately
     }
-    setConnected(null);
+    if (isCurrentSession()) setConnected(null);
     setShowRebootConfirm(false);
   };
 
@@ -340,7 +380,8 @@ export function DevicePanel() {
           value={selectedPort ?? ""}
           onChange={(e) => handleSelectPort(e.target.value || null)}
           disabled={isConnected || isConnecting}
-          className="max-w-[100px] bg-surface text-primary text-sm border border-elevated rounded px-2 py-1 disabled:opacity-50 focus:outline-none focus:border-accent [&>option]:bg-surface [&>option]:text-primary"
+          aria-label="USB port"
+          className="w-[124px] shrink-0 bg-surface text-primary text-sm border border-elevated rounded px-2 py-1 disabled:opacity-50 focus:outline-none focus:border-accent [&>option]:bg-surface [&>option]:text-primary"
         >
           <option value="" className="bg-surface text-primary">Select port…</option>
           {ports.map((p) => (
@@ -449,7 +490,7 @@ export function DevicePanel() {
 
       <div className="flex-1" />
 
-      <GlobalSearch />
+      <GlobalSearch key={session} />
 
       {showRebootConfirm && (
         <ConfirmDialog

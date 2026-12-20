@@ -96,6 +96,7 @@ pub async fn apps_parse_paths(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn apps_read_icon(
     path: DevicePath,
+    size: u32,
     state: State<'_, AppState>,
 ) -> Result<Option<String>> {
     if !path.to_lowercase().ends_with(".fap") {
@@ -103,7 +104,17 @@ pub async fn apps_read_icon(
     }
 
     with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let bytes = storage::storage_read(client, &path, |_, _| {}, || false)?;
+        // Reject a replacement that grew since indexing before reading its body.
+        let mut bytes = Vec::new();
+        storage::storage_read_to_writer_exact(
+            client,
+            &path,
+            &mut bytes,
+            Some(u64::from(size)),
+            None,
+            |_, _| {},
+            || false,
+        )?;
         let icon = fap_icon::extract(&bytes)
             .map(|d| base64::engine::general_purpose::STANDARD.encode(d.icon));
         Ok(icon)

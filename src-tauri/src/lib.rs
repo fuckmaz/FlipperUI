@@ -284,6 +284,16 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // A missing entry script cannot invoke close_splashscreen. Reveal
+            // the static retry link once, without refocusing a healthy app.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if handle.get_webview_window("splashscreen").is_some() {
+                    commands::window::close_splashscreen(handle);
+                }
+            });
+
             // Custom app-menu with a "Settings…" item (Cmd+,). Clicking it
             // emits "open-settings" so the frontend can open the dialog.
             // We also reconstruct the standard Edit + Window submenus so
@@ -449,6 +459,9 @@ pub fn run() {
             commands::recovery::backup_create,
             commands::recovery::backup_restore_preview_begin,
             commands::recovery::backup_restore_preview,
+            commands::recovery::restore::backup_restore_apply_begin,
+            commands::recovery::restore::backup_restore_apply,
+            commands::recovery::restore::cancel_restore_apply,
             commands::recovery::cancel_backup,
             commands::recovery::cancel_restore_preview,
             commands::device::power_info,

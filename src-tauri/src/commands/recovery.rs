@@ -9,6 +9,8 @@
 //! it validates the complete local bundle, inspects current device entries,
 //! and reports every action/conflict without issuing writes.
 
+pub mod restore;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -82,6 +84,7 @@ pub enum RecoveryStage {
     Backup,
     Verify,
     Preview,
+    Restore,
     Done,
 }
 
@@ -122,6 +125,8 @@ pub enum RestoreActionKind {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreAction {
+    #[serde(skip)]
+    existing: Option<DeviceSnapshot>,
     device_path: DevicePath,
     entry_kind: BackupEntryKind,
     action: RestoreActionKind,
@@ -132,6 +137,7 @@ pub struct RestoreAction {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RestorePreview {
+    preview_id: u64,
     schema_version: u32,
     backup_id: String,
     dry_run: bool,
@@ -149,7 +155,7 @@ struct PlannedEntry {
     size: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct DeviceSnapshot {
     kind: BackupEntryKind,
     size: u64,
@@ -174,11 +180,17 @@ impl PreviewDevice for FlipperPreviewDevice<'_> {
             Err(error) => return Err(error),
         };
         match entry.r#type {
-            0 => Ok(Some(DeviceSnapshot {
-                kind: BackupEntryKind::File,
-                size: entry.size as u64,
-                md5: Some(storage::storage_md5sum(self.client, path)?),
-            })),
+            0 => {
+                let md5 = storage::storage_md5sum(self.client, path)?;
+                if !is_hex_digest(&md5, 32) {
+                    return Err(FlipperError::UnexpectedResponse);
+                }
+                Ok(Some(DeviceSnapshot {
+                    kind: BackupEntryKind::File,
+                    size: entry.size as u64,
+                    md5: Some(md5.to_ascii_lowercase()),
+                }))
+            }
             1 => Ok(Some(DeviceSnapshot {
                 kind: BackupEntryKind::Directory,
                 size: 0,
@@ -859,8 +871,9 @@ fn hash_file(
     mut file: File,
     cancelled: &dyn Fn() -> bool,
     mut progress: impl FnMut(u64),
-) -> Result<(u64, String)> {
+) -> Result<(u64, String, String)> {
     let mut hasher = Sha256::new();
+    let mut md5 = md5::Md5::new();
     let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
     let mut bytes = 0_u64;
     loop {
@@ -875,10 +888,15 @@ fn hash_file(
             break;
         }
         hasher.update(&buffer[..read]);
+        md5.update(&buffer[..read]);
         bytes = bytes.saturating_add(read as u64);
         progress(bytes);
     }
-    Ok((bytes, format!("{:x}", hasher.finalize())))
+    Ok((
+        bytes,
+        format!("{:x}", hasher.finalize()),
+        format!("{:x}", md5.finalize()),
+    ))
 }
 
 fn verify_backup_files(
@@ -908,9 +926,10 @@ fn verify_backup_files(
                     });
                 }
                 let start = completed;
-                let (actual_size, actual_hash) = hash_file(file, cancelled, |current| {
-                    progress(start.saturating_add(current).min(total), total);
-                })?;
+                let (actual_size, actual_hash, actual_md5) =
+                    hash_file(file, cancelled, |current| {
+                        progress(start.saturating_add(current).min(total), total);
+                    })?;
                 if actual_size != entry.size {
                     return Err(FlipperError::IntegrityMismatch {
                         algorithm: "size",
@@ -924,6 +943,13 @@ fn verify_backup_files(
                         algorithm: "sha256",
                         expected: expected_hash.into(),
                         actual: actual_hash,
+                    });
+                }
+                if entry.device_md5.as_deref() != Some(&actual_md5) {
+                    return Err(FlipperError::IntegrityMismatch {
+                        algorithm: "md5",
+                        expected: entry.device_md5.clone().unwrap_or_default(),
+                        actual: actual_md5,
                     });
                 }
                 completed = completed.saturating_add(actual_size);
@@ -1113,6 +1139,7 @@ fn create_backup(
 }
 
 fn build_restore_preview(
+    preview_id: u64,
     manifest: &BackupManifest,
     device: &mut dyn PreviewDevice,
     cancelled: &dyn Fn() -> bool,
@@ -1124,7 +1151,18 @@ fn build_restore_preview(
     for (index, entry) in manifest.entries.iter().enumerate() {
         check_cancelled(cancelled)?;
         let existing = device.inspect(&entry.device_path)?;
-        let (action, conflict, reason) = match (entry.kind, existing) {
+        let (action, conflict, reason) = match (entry.kind, &existing) {
+            (_, _)
+                if entry.device_path.is_root()
+                    && (entry.kind != BackupEntryKind::Directory
+                        || !matches!(&existing, Some(snapshot) if snapshot.kind == BackupEntryKind::Directory)) =>
+            {
+                (
+                    RestoreActionKind::TypeConflict,
+                    true,
+                    "storage volume is unavailable or invalid".into(),
+                )
+            }
             (BackupEntryKind::Directory, None) => (
                 RestoreActionKind::CreateDirectory,
                 false,
@@ -1185,6 +1223,7 @@ fn build_restore_preview(
             ),
         };
         actions.push(RestoreAction {
+            existing,
             device_path: entry.device_path.clone(),
             entry_kind: entry.kind,
             action,
@@ -1218,6 +1257,7 @@ fn build_restore_preview(
         .count();
     let conflict_count = actions.iter().filter(|action| action.conflict).count();
     Ok(RestorePreview {
+        preview_id,
         schema_version: manifest.schema_version,
         backup_id: manifest.backup_id.clone(),
         dry_run: true,
@@ -1288,12 +1328,47 @@ pub async fn backup_restore_preview(
         .operations
         .begin_with_id(OperationName::RestorePreview, operation_id)?;
     let cancelled = operation.cancel_token();
-    let local_cancelled = Arc::clone(&cancelled);
-    let local_progress = on_progress.clone();
-    let root = PathBuf::from(backup_path);
-    let manifest = tauri::async_runtime::spawn_blocking(move || {
+    let manifest = verified_plan(
+        PathBuf::from(backup_path),
+        operation_id,
+        Arc::clone(&cancelled),
+        on_progress.clone(),
+    )
+    .await?;
+    with_connection(Arc::clone(&state.connection_owner), move |client| {
+        let _operation = operation;
+        client.restore_receipt = None;
+        let preview = inspect_plan(
+            &manifest,
+            client,
+            operation_id,
+            operation_id,
+            &cancelled,
+            &on_progress,
+        )?;
+        check_cancelled(&|| cancelled.load(Ordering::Acquire))?;
+        client.restore_receipt = Some((operation_id, restore::fingerprint(&manifest, &preview)?));
+        let total = manifest.entries.len() as u64;
+        send_progress(
+            &on_progress,
+            operation_id,
+            RecoveryStage::Done,
+            ProgressTracker::default().finish(total, total),
+        );
+        Ok(preview)
+    })
+    .await
+}
+
+async fn verified_plan(
+    root: PathBuf,
+    operation_id: u64,
+    local_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    local_progress: Channel<RecoveryProgress>,
+) -> Result<BackupManifest> {
+    tauri::async_runtime::spawn_blocking(move || {
         let tracker = RefCell::new(ProgressTracker::default());
-        verify_backup_files(
+        let mut manifest = verify_backup_files(
             &root,
             &|| local_cancelled.load(Ordering::Acquire),
             |completed, total| {
@@ -1305,35 +1380,37 @@ pub async fn backup_restore_preview(
                     snapshot,
                 );
             },
-        )
-    })
-    .await
-    .map_err(|error| FlipperError::Internal(error.to_string()))??;
-
-    with_connection(Arc::clone(&state.connection_owner), move |client| {
-        let _operation = operation;
-        let tracker = RefCell::new(ProgressTracker::default());
-        let mut device = FlipperPreviewDevice { client };
-        let preview = build_restore_preview(
-            &manifest,
-            &mut device,
-            &|| cancelled.load(Ordering::Acquire),
-            |completed, total| {
-                let snapshot = tracker.borrow_mut().update(completed, total);
-                send_progress(&on_progress, operation_id, RecoveryStage::Preview, snapshot);
-            },
         )?;
-        send_progress(
-            &on_progress,
-            operation_id,
-            RecoveryStage::Done,
-            tracker
-                .borrow_mut()
-                .finish(manifest.entries.len() as u64, manifest.entries.len() as u64),
-        );
-        Ok(preview)
+        restore::include_parents(&mut manifest)?;
+        Ok(manifest)
     })
     .await
+    .map_err(|error| FlipperError::Internal(error.to_string()))?
+}
+
+fn inspect_plan(
+    manifest: &BackupManifest,
+    client: &mut FlipperClient,
+    preview_id: u64,
+    operation_id: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+    on_progress: &Channel<RecoveryProgress>,
+) -> Result<RestorePreview> {
+    let mut tracker = ProgressTracker::default();
+    build_restore_preview(
+        preview_id,
+        manifest,
+        &mut FlipperPreviewDevice { client },
+        &|| cancelled.load(Ordering::Acquire),
+        |completed, total| {
+            send_progress(
+                on_progress,
+                operation_id,
+                RecoveryStage::Preview,
+                tracker.update(completed, total),
+            );
+        },
+    )
 }
 
 #[tauri::command]
@@ -1359,7 +1436,7 @@ mod tests {
 
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn test_dir(label: &str) -> PathBuf {
+    pub(super) fn test_dir(label: &str) -> PathBuf {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "flipperui-recovery-{label}-{}-{id}",
@@ -1373,7 +1450,7 @@ mod tests {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    fn valid_manifest(contents: &[u8]) -> BackupManifest {
+    pub(super) fn valid_manifest(contents: &[u8]) -> BackupManifest {
         let root = DevicePath::try_from("/ext").unwrap();
         let file_path = DevicePath::try_from("/ext/card.nfc").unwrap();
         BackupManifest {
@@ -1396,13 +1473,13 @@ mod tests {
                     device_path: file_path,
                     size: contents.len() as u64,
                     sha256: Some(sha256(contents)),
-                    device_md5: Some("0123456789abcdef0123456789abcdef".into()),
+                    device_md5: Some(format!("{:x}", md5::Md5::digest(contents))),
                 },
             ],
         }
     }
 
-    fn write_fixture(root: &Path, manifest: &BackupManifest, contents: &[u8]) {
+    pub(super) fn write_fixture(root: &Path, manifest: &BackupManifest, contents: &[u8]) {
         let file = manifest
             .entries
             .iter()
@@ -1648,7 +1725,8 @@ mod tests {
             writes: 0,
         };
 
-        let preview = build_restore_preview(&manifest, &mut device, &|| false, |_, _| {}).unwrap();
+        let preview =
+            build_restore_preview(1, &manifest, &mut device, &|| false, |_, _| {}).unwrap();
 
         assert!(preview.dry_run);
         assert_eq!(preview.overwrite_count, 1);

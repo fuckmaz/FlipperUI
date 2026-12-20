@@ -16,6 +16,8 @@ dist-ssr/
 
 # Test / coverage
 coverage/
+/playwright-report/
+/test-results/
 
 # Caches
 .eslintcache
@@ -57,4 +59,21 @@ Thumbs.db
 CLAUDE.md
 AGENTS.md
 OPTIMIZATION_ROADMAP.md
-design_handoff_gpio_redesign/
+
+# Local design mockups and review exports
+design_handoff_*/
+mockups/
+FlipperUI-review/
+FlipperUI-3D/
+FlipperUI-Dashboard/
+*.dc.html
+*.mockup.html
+*.mockup.png
+/FlipperUI-3D*.html
+/FlipperUI-Dashboard*.html
+/GPIO-directions.html
+/GPIO-comparison.png
+/GPIO-04-Watch-bench-*.html
+/GPIO-04-Watch-bench-*.png
+/Watch-bench-*.png
+/artifacts/

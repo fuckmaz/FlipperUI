@@ -112,7 +112,7 @@ export function FileBrowser() {
   return (
     <div className="flex flex-col h-full relative">
       <BreadcrumbBar />
-      <Toolbar />
+      <Toolbar key={currentPath} />
       <FileList />
       {transferProgress !== null && (
         <ProgressBar value={transferProgress} onCancel={handleCancelTransfer} />

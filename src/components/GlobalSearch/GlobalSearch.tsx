@@ -25,8 +25,8 @@ interface SearchHit {
   name: string;
   /** Secondary line (path / category / freq / kind, depending on library). */
   detail: string;
-  /** Raw lowercased haystack used for substring scoring. */
-  haystack: string;
+  path: string;
+  rank: number;
 }
 
 export function GlobalSearch() {
@@ -37,10 +37,11 @@ export function GlobalSearch() {
   const nfc = useFlipperStore((s) => s.nfcEntries);
   const rfid = useFlipperStore((s) => s.rfidEntries);
   const badusb = useFlipperStore((s) => s.badusbEntries);
-  const apps = useFlipperStore((s) => s.appEntries);
+  const apps = useFlipperStore((s) => s.isConnected ? s.appEntries : null);
   const fileEntries = useFlipperStore((s) => s.entries);
   const currentPath = useFlipperStore((s) => s.currentPath);
 
+  const [limit, setLimit] = useState(MAX_RESULTS_PER_GROUP);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -92,11 +93,13 @@ export function GlobalSearch() {
     return () => window.removeEventListener("keydown", onKey);
   }, [query]);
 
-  const results = useMemo<SearchHit[]>(() => {
+  const { results, more } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return [];
+    if (!q) return { results: [], more: false };
 
     const hits: SearchHit[] = [];
+    let more = false;
+    const rank = (name: string) => name === q ? 0 : name.startsWith(q) ? 1 : 2;
 
     const pushFrom = <T,>(
       collection: T[],
@@ -109,14 +112,20 @@ export function GlobalSearch() {
       extraHaystack: (e: T) => string,
       idKey: (e: T) => string,
     ) => {
-      let added = 0;
+      // Bound the retained matches even for a query matching the entire library.
+      const buckets: SearchHit[][] = [[], [], []];
       for (const e of collection) {
         const hayName = name(e).toLowerCase();
-        const hayDetail = detail(e).toLowerCase();
-        const hayExtra = extraHaystack(e).toLowerCase();
-        const hay = `${hayName} ${hayDetail} ${hayExtra}`;
-        if (!hay.includes(q)) continue;
-        hits.push({
+        const priority = rank(hayName);
+        if (!hayName.includes(q) &&
+            !`${hayName} ${detail(e)} ${extraHaystack(e)}`.toLowerCase().includes(q)) continue;
+        const bucket = buckets[priority];
+        if (bucket.length >= limit) {
+          more = true;
+          if (buckets[0].length === limit) break;
+          continue;
+        }
+        bucket.push({
           id: `${view}:${idKey(e)}`,
           view,
           groupLabel,
@@ -124,15 +133,17 @@ export function GlobalSearch() {
           iconSvg,
           name: name(e),
           detail: detail(e),
-          haystack: hay,
+          path: idKey(e),
+          rank: priority,
         });
-        added += 1;
-        if (added >= MAX_RESULTS_PER_GROUP) break;
       }
+      const group = buckets.flat();
+      more ||= group.length > limit;
+      hits.push(...group.slice(0, limit));
     };
 
     pushFrom(
-      apps,
+      apps ?? [],
       "apps",
       "Apps",
       Zap,
@@ -221,34 +232,13 @@ export function GlobalSearch() {
     // File browser: only the currently-loaded directory is indexed (the
     // backend doesn't ship a recursive file index). Surface those hits with a
     // "Files (current dir)" label so the limited scope is obvious.
-    {
-      let added = 0;
-      for (const e of fileEntries) {
-        if (!e.name.toLowerCase().includes(q)) continue;
-        hits.push({
-          id: `files:${currentPath}/${e.name}`,
-          view: "files",
-          groupLabel: "Files (current dir)",
-          Icon: FolderTree,
-          name: e.name,
-          detail: currentPath,
-          haystack: `${e.name} ${currentPath}`.toLowerCase(),
-        });
-        added += 1;
-        if (added >= MAX_RESULTS_PER_GROUP) break;
-      }
-    }
+    pushFrom(fileEntries, "files", "Files (current dir)", FolderTree, undefined,
+      (e) => e.name, () => "", () => "", (e) => currentPath + "/" + e.name);
 
-    // Rank "starts-with" hits ahead of mid-string hits, then break ties by
-    // group order (already encoded by insertion above).
-    hits.sort((a, b) => {
-      const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1;
-      const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1;
-      return aStarts - bStarts;
-    });
-
-    return hits.slice(0, MAX_TOTAL_RESULTS);
-  }, [query, subghz, ir, nfc, rfid, badusb, apps, fileEntries, currentPath]);
+    hits.sort((a, b) => a.rank - b.rank);
+    const total = limit === MAX_RESULTS_PER_GROUP ? MAX_TOTAL_RESULTS : limit * 7;
+    return { results: hits.slice(0, total), more: more || hits.length > total };
+  }, [limit, query, subghz, ir, nfc, rfid, badusb, apps, fileEntries, currentPath]);
 
   // Snap the selection back to the top whenever the result set changes — keeps
   // Enter from firing a stale, out-of-range item.
@@ -257,15 +247,8 @@ export function GlobalSearch() {
   }, [results.length, activeIdx]);
 
   const select = (hit: SearchHit) => {
-    if (hit.view === "files") {
-      // Files don't support an injected query (the FileBrowser's filter is
-      // local to FileList); just navigate to the view so the user lands where
-      // the match lives.
-      setActiveView("files");
-    } else {
-      setActiveView(hit.view);
-      setInjection({ view: hit.view, query });
-    }
+    setInjection({ view: hit.view, query: hit.view === "files" ? hit.name : hit.path });
+    setActiveView(hit.view);
     collapse();
   };
 
@@ -310,6 +293,7 @@ export function GlobalSearch() {
             ref={inputRef}
             value={query}
             onChange={(e) => {
+              setLimit(MAX_RESULTS_PER_GROUP);
               setQuery(e.target.value);
               setOpen(true);
               setActiveIdx(0);
@@ -343,7 +327,14 @@ export function GlobalSearch() {
               No matches found.
             </div>
           ) : (
-            <Grouped results={results} activeIdx={activeIdx} onSelect={select} onHover={setActiveIdx} />
+            <>
+              <Grouped results={results} activeIdx={activeIdx} onSelect={select} onHover={setActiveIdx} />
+              {more && (
+                <button className="w-full py-2 text-xs text-accent" onClick={() => setLimit(limit + 12)}>
+                  Show more matches
+                </button>
+              )}
+            </>
           )}
         </div>
       )}
@@ -376,7 +367,7 @@ function Grouped({
   return (
     <div className="py-1">
       {groups.map((g) => (
-        <div key={g.label}>
+        <div key={g.items[0].hit.id}>
           <div className="px-3 pt-2 pb-1 text-[10px] uppercase tracking-wide text-muted">
             {g.label}
           </div>
@@ -409,6 +400,7 @@ function Row({
   const Icon = hit.Icon;
   return (
     <div
+      title={hit.path}
       role="option"
       aria-selected={active}
       onMouseEnter={onMouseEnter}
@@ -429,7 +421,7 @@ function Row({
       )}
       <div className="flex-1 min-w-0 flex flex-col">
         <span className="truncate text-primary">{hit.name}</span>
-        <span className="truncate text-[10px] text-dim">{hit.detail}</span>
+        <span className="truncate text-[10px] text-muted">{hit.detail && hit.detail !== hit.path ? hit.detail + " · " : ""}{hit.path}</span>
       </div>
     </div>
   );

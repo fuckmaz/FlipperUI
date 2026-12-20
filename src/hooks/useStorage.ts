@@ -40,6 +40,7 @@ export interface StorageDeleteBatchResult {
 }
 
 export function useStorage() {
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const setEntries = useFlipperStore((s) => s.setEntries);
   const setLoading = useFlipperStore((s) => s.setLoading);
   const setError = useFlipperStore((s) => s.setError);
@@ -50,30 +51,32 @@ export function useStorage() {
       useFlipperStore.getState().fileBrowserDeleting &&
       !allowWhileDeleting
     ) return;
-    setLoading(true);
-    setError(null);
+    if (!isCurrent()) return;
+    const current = useFlipperStore.getState().beginListing(path);
+    if (!current) return;
     try {
       const entries = await storageList(path);
+      if (!current()) return;
       entries.sort((a, b) => {
         if (a.file_type !== b.file_type) return b.file_type - a.file_type;
         return a.name.localeCompare(b.name);
       });
       setEntries(entries);
     } catch (e: unknown) {
-      setError(commandErrorMessage(e, "storage_list"));
+      if (current()) setError(commandErrorMessage(e, "storage_list"));
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
-  }, [setEntries, setLoading, setError]);
+  }, [isCurrent, setEntries, setLoading, setError]);
 
   const download = useCallback(async (name: string) => {
-    if (useFlipperStore.getState().fileBrowserDeleting) return;
+    if (!isCurrent() || useFlipperStore.getState().fileBrowserDeleting || useFlipperStore.getState().isLoading) return;
     const currentPath = useFlipperStore.getState().currentPath;
     const remotePath = joinPath(currentPath, name);
     let failed = false;
     try {
       const savePath = await save({ defaultPath: name });
-      if (!savePath) return;
+      if (!isCurrent() || !savePath) return;
 
       setTransferProgress(0);
 
@@ -94,19 +97,19 @@ export function useStorage() {
         setTimeout(() => setTransferProgress(null), 600);
       }
     }
-  }, [setError, setTransferProgress]);
+  }, [isCurrent, setError, setTransferProgress]);
 
   // Recursive folder download: pick a parent directory, then mirror the
   // remote tree under `<picked>/<folderName>`. Reuses the same
   // `download-progress` event stream as single-file downloads.
   const downloadFolder = useCallback(async (name: string) => {
-    if (useFlipperStore.getState().fileBrowserDeleting) return;
+    if (!isCurrent() || useFlipperStore.getState().fileBrowserDeleting || useFlipperStore.getState().isLoading) return;
     const currentPath = useFlipperStore.getState().currentPath;
     const remotePath = joinPath(currentPath, name);
     let failed = false;
     try {
       const parentDir = await open({ directory: true, multiple: false });
-      if (!parentDir || Array.isArray(parentDir)) return;
+      if (!isCurrent() || !parentDir || Array.isArray(parentDir)) return;
       const sep = parentDir.includes("\\") && !parentDir.includes("/") ? "\\" : "/";
       const localDest = parentDir.endsWith(sep)
         ? `${parentDir}${name}`
@@ -131,12 +134,12 @@ export function useStorage() {
         setTimeout(() => setTransferProgress(null), 600);
       }
     }
-  }, [setError, setTransferProgress]);
+  }, [isCurrent, setError, setTransferProgress]);
 
   // `destDir` lets a drop target (folder row) upload into a path that isn't
   // the currently-shown directory. Defaults to currentPath for normal uploads.
   const uploadFile = useCallback(async (localPath: string, destDir?: string) => {
-    if (useFlipperStore.getState().fileBrowserDeleting) return;
+    if (!isCurrent() || useFlipperStore.getState().fileBrowserDeleting || useFlipperStore.getState().isLoading) return;
     const currentPath = useFlipperStore.getState().currentPath;
     const dir = destDir ?? currentPath;
     let failed = false;
@@ -166,20 +169,20 @@ export function useStorage() {
         setTimeout(() => setTransferProgress(null), 600);
       }
     }
-  }, [setError, setTransferProgress, refresh]);
+  }, [isCurrent, setError, setTransferProgress, refresh]);
 
   const upload = useCallback(async () => {
-    if (useFlipperStore.getState().fileBrowserDeleting) return;
+    if (!isCurrent() || useFlipperStore.getState().fileBrowserDeleting || useFlipperStore.getState().isLoading) return;
     const selected = await open({ multiple: true });
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
     for (const path of paths) {
       await uploadFile(path);
     }
-  }, [uploadFile]);
+  }, [isCurrent, uploadFile]);
 
   const mkdir = useCallback(async (name: string) => {
-    if (useFlipperStore.getState().fileBrowserDeleting) return;
+    if (!isCurrent() || useFlipperStore.getState().fileBrowserDeleting || useFlipperStore.getState().isLoading) return;
     const currentPath = useFlipperStore.getState().currentPath;
     const path = joinPath(currentPath, name);
     try {
@@ -188,10 +191,10 @@ export function useStorage() {
     } catch (e: unknown) {
       setError(commandErrorMessage(e, "storage_mkdir"));
     }
-  }, [setError, refresh]);
+  }, [isCurrent, setError, refresh]);
 
   const rename = useCallback(async (oldName: string, newName: string) => {
-    if (useFlipperStore.getState().fileBrowserDeleting) return;
+    if (!isCurrent() || useFlipperStore.getState().fileBrowserDeleting || useFlipperStore.getState().isLoading) return;
     if (!newName.trim() || newName === oldName) return;
     const currentPath = useFlipperStore.getState().currentPath;
     const oldPath = joinPath(currentPath, oldName);
@@ -202,7 +205,7 @@ export function useStorage() {
     } catch (e: unknown) {
       setError(commandErrorMessage(e, "storage_rename"));
     }
-  }, [setError, refresh]);
+  }, [isCurrent, setError, refresh]);
 
   /**
    * Delete a confirmed snapshot of file-browser entries in a controlled,
@@ -220,6 +223,10 @@ export function useStorage() {
     let result: StorageDeleteBatchResult;
 
     try {
+      const state = useFlipperStore.getState();
+      if (!isCurrent() || state.isLoading || state.currentPath !== refreshPath) {
+        throw new Error("Folder changed. Select the files again.");
+      }
       const response = await storageDeleteMany(
         targets.map((target) => ({
           path: target.path,
@@ -276,7 +283,7 @@ export function useStorage() {
     }
 
     return result;
-  }, [refresh]);
+  }, [refresh, isCurrent]);
 
   return {
     refresh,

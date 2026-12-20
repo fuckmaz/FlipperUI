@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import {
   deviceInfoAll,
   ping,
+  onStorageChange,
   powerInfo,
   storageDu,
   storageInfo,
@@ -33,6 +34,8 @@ export const deviceTelemetry = new DeviceTelemetryService(
   browserScheduler,
   browserVisibility,
 );
+
+onStorageChange(() => deviceTelemetry.invalidateInternal());
 
 export function useDeviceTelemetry() {
   return useSyncExternalStore(

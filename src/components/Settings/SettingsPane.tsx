@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -35,8 +35,8 @@ import {
   LifeBuoy,
 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { DiagPanel } from "../DevTools/DiagPanel";
 import {
+  DEFAULT_SETTINGS,
   loadSettings,
   exportSettingsJson,
   importSettingsJson,
@@ -78,6 +78,10 @@ const LATEST_RELEASE_URL = `${REPO_URL}/releases/latest`;
 
 const LANGUAGE_OPTIONS = [{ code: "en", label: "English" }];
 
+const DiagPanel = lazy(() =>
+  import("../DevTools/DiagPanel").then((m) => ({ default: m.DiagPanel })),
+);
+
 export function SettingsPane() {
   const [version, setVersion] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -101,6 +105,16 @@ export function SettingsPane() {
     appIconVariants().then(setIconVariants).catch(() => {});
     return subscribeSettings(setSettings);
   }, []);
+
+  const [previewError, setPreviewError] = useState(false);
+  const onDashboardPreview = async (dashboard3D: boolean) => {
+    setPreviewError(false);
+    try {
+      await updateSettings({ appearance: { dashboard3D } });
+    } catch {
+      setPreviewError(true);
+    }
+  };
 
   const onLanguageChange = async (lang: string) => {
     const next = await updateSettings({ language: lang });
@@ -566,6 +580,23 @@ export function SettingsPane() {
           />
           <div className="h-px bg-border-subtle" />
           <Row
+            label="3D dashboard device (Preview)"
+            hint="Drag the Flipper to rotate it or expand it for a closer look. Turn this off to use the original picture."
+          >
+            <Toggle
+              ariaLabel="3D dashboard device"
+              checked={settings?.appearance.dashboard3D ?? DEFAULT_SETTINGS.appearance.dashboard3D}
+              disabled={!settings}
+              onChange={onDashboardPreview}
+            />
+          </Row>
+          {previewError && (
+            <p role="alert" className="text-xs text-danger">
+              Could not save the preview setting. Try again.
+            </p>
+          )}
+          <div className="h-px bg-border-subtle" />
+          <Row
             label="Theme accent"
             hint="Tint applied to highlights, focus rings, and active states. The FlipperUI brand orange in the splash and app header stays as-is."
           >
@@ -777,7 +808,9 @@ export function SettingsPane() {
         <SettingsFooter version={version} />
       </div>
 
-      {diagOpen && <DiagPanel onClose={() => setDiagOpen(false)} />}
+      {diagOpen && <Suspense fallback={<div role="status" className="fixed inset-0 z-40 grid place-items-center bg-black/60 text-xs text-primary">Loading…</div>}>
+          <DiagPanel onClose={() => setDiagOpen(false)} />
+        </Suspense>}
     </div>
   );
 }

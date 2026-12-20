@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
+  ArchiveRestore,
   Battery,
   BatteryCharging,
   BatteryLow,
@@ -13,11 +14,12 @@ import {
   Usb,
   Zap,
 } from "lucide-react";
+import { loadSettings, subscribeSettings } from "../../lib/settings";
+import { shellFor } from "../../lib/deviceFinish";
 import { useFlipperStore } from "../../store/useFlipperStore";
 import { deviceTelemetry, useDeviceTelemetry } from "../../lib/deviceTelemetry";
 import { FlipperSvgIcon } from "../ui/FlipperSvgIcon";
 import { DeviceSettingsCard } from "../DeviceSettings/DeviceSettingsCard";
-import { FirmwareFlashModal } from "../FirmwareFlash/FirmwareFlashModal";
 import type { StorageInfo as StorageInfoType } from "../../types/flipper";
 import { resolveFeatureAvailability } from "../../lib/capabilities";
 
@@ -31,6 +33,21 @@ import nfcIconSvg from "../../assets/icons/nfc.svg?raw";
 import rfidIconSvg from "../../assets/icons/125.svg?raw";
 import badusbIconSvg from "../../assets/icons/badusb.svg?raw";
 import pluginsIconSvg from "../../assets/icons/plugins.svg?raw";
+
+const FirmwareFlashModal = lazy(() =>
+  import("../FirmwareFlash/FirmwareFlashModal").then((m) => ({ default: m.FirmwareFlashModal })),
+);
+
+const RecoveryModal = lazy(() => import("./RecoveryModal"));
+
+const DevicePreview = lazy(() =>
+  import("./device/DevicePreview").catch(() => ({ default: PreviewUnavailable })),
+);
+
+function PreviewUnavailable({ unavailable }: { unavailable: () => void }) {
+  useEffect(unavailable, [unavailable]);
+  return <></>;
+}
 
 const flipperVariants: Record<string, string> = {
   "1": blackFlipper,
@@ -52,12 +69,24 @@ export function Dashboard() {
 
   const {
     power,
+    deviceInfo: details,
     storage: sd,
     internalBytes,
+    internalSampledAt,
     loading,
     refreshedAt,
   } = useDeviceTelemetry();
+  const [showRecovery, setShowRecovery] = useState(false);
   const [showFirmware, setShowFirmware] = useState(false);
+
+  const [preview, setPreview] = useState(false);
+  const unavailable = useCallback(() => setPreview(false), []);
+  useEffect(() => {
+    void loadSettings()
+      .then(({ appearance }) => setPreview(appearance.dashboard3D))
+      .catch(unavailable);
+    return subscribeSettings(({ appearance }) => setPreview(appearance.dashboard3D));
+  }, [unavailable]);
 
   const hardwareColor = deviceInfo?.hardware_name?.includes("Black")
     ? "1"
@@ -65,6 +94,15 @@ export function Dashboard() {
       ? "2"
       : "3";
   const flipperImg = flipperVariants[hardwareColor] ?? whiteFlipper;
+
+  const picture = (
+    <img
+      src={flipperImg}
+      alt="Flipper Zero"
+      className="w-44 max-w-full h-auto select-none"
+      draggable={false}
+    />
+  );
 
   const firmwareAvailability = resolveFeatureAvailability(
     deviceInfo?.capabilities.firmware_update,
@@ -92,7 +130,16 @@ export function Dashboard() {
             </span>
           )}
           <button
-            onClick={() => void deviceTelemetry.refresh()}
+            onClick={() => setShowRecovery(true)}
+            disabled={!isConnected}
+            title={isConnected ? "Back up or restore device files" : "Connect a Flipper to back up or restore files"}
+            className="flex items-center gap-1 px-2 py-1 text-[11px] text-secondary hover:text-primary border border-border-subtle rounded hover:bg-surface/60 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <ArchiveRestore size={11} />
+            Backup &amp; restore
+          </button>
+          <button
+            onClick={() => void deviceTelemetry.refresh(false, true)}
             disabled={!isConnected || loading}
             title={isConnected ? "Refresh" : "Connect to refresh"}
             className="flex items-center gap-1 px-2 py-1 text-[11px] text-secondary hover:text-primary border border-border-subtle rounded hover:bg-surface/60 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -104,23 +151,33 @@ export function Dashboard() {
       </header>
 
       <div className="flex-1 min-h-0 overflow-y-auto">
-        <div className="max-w-6xl mx-auto px-4 py-5 flex flex-col gap-4">
+        <div className={`max-w-6xl mx-auto px-4 py-5 flex flex-col gap-4 ${preview ? "dashboard-compact" : ""}`}>
           {/* Hero */}
-          <section className="relative flex flex-col sm:flex-row items-center sm:items-stretch gap-5 px-4 py-4 bg-panel/60 border border-border-subtle rounded-lg">
-            <img
-              src={flipperImg}
-              alt="Flipper Zero"
-              className="w-44 max-w-full h-auto select-none"
-              draggable={false}
-            />
-            <div className="flex-1 flex flex-col gap-2 min-w-0 text-center sm:text-left justify-center">
+          <section className="dashboard-device relative flex flex-col sm:flex-row items-center sm:items-stretch gap-5 px-4 py-4 bg-panel/60 border border-border-subtle rounded-lg">
+            {preview ? (
+              <Suspense fallback={picture}>
+                <DevicePreview
+                  key={deviceInfo?.hardware_uid}
+                  uid={deviceInfo?.hardware_uid}
+                  detected={
+                    deviceInfo
+                      ? shellFor(details?.hardware_color, deviceInfo.hardware_name)
+                      : "Transparent"
+                  }
+                  unavailable={unavailable}
+                />
+              </Suspense>
+            ) : (
+              picture
+            )}
+            <div className="dashboard-identity flex-1 flex flex-col gap-2 min-w-0 text-center sm:text-left justify-center">
               <div className="flex items-center justify-center sm:justify-start gap-2 flex-wrap">
                 <h1 className="text-xl font-semibold text-primary truncate">
                   {deviceInfo?.hardware_name ?? "Flipper Zero"}
                 </h1>
                 <ConnectionPill kind={connectionKind} connected={isConnected} />
               </div>
-              <div className="text-xs text-secondary flex flex-wrap gap-x-3 gap-y-0.5 justify-center sm:justify-start">
+              <div className="dashboard-meta text-xs text-secondary flex flex-wrap gap-x-3 gap-y-0.5 justify-center sm:justify-start">
                 {deviceInfo?.firmware_version && (
                   <span>fw {deviceInfo.firmware_version}</span>
                 )}
@@ -133,14 +190,14 @@ export function Dashboard() {
               </div>
               {deviceInfo?.hardware_uid && (
                 <div
-                  className="text-[11px] text-dim font-mono truncate"
+                  className="dashboard-uid text-[11px] text-dim font-mono truncate"
                   title={deviceInfo.hardware_uid}
                 >
                   UID {deviceInfo.hardware_uid}
                 </div>
               )}
             </div>
-            <div className="absolute bottom-2 right-2 flex items-center gap-2">
+            <div className="dashboard-actions absolute bottom-2 right-2 flex items-center gap-2">
               <div className="relative group/fw">
                 <button
                   type="button"
@@ -181,6 +238,7 @@ export function Dashboard() {
             <StorageCard
               sd={sd}
               internalBytes={internalBytes}
+              internalSampledAt={internalSampledAt}
               loading={loading && !sd}
             />
             <DeviceSettingsCard />
@@ -240,8 +298,15 @@ export function Dashboard() {
         </div>
       </div>
 
+      {showRecovery && (
+        <Suspense fallback={null}>
+          <RecoveryModal device={deviceInfo} onClose={() => setShowRecovery(false)} />
+        </Suspense>
+      )}
       {showFirmware && (
-        <FirmwareFlashModal onClose={() => setShowFirmware(false)} />
+        <Suspense fallback={<div role="status" className="fixed inset-0 z-40 grid place-items-center bg-black/60 text-xs text-primary">Loading…</div>}>
+          <FirmwareFlashModal onClose={() => setShowFirmware(false)} />
+        </Suspense>
       )}
     </div>
   );
@@ -377,10 +442,12 @@ function BatteryCard({
 function StorageCard({
   sd,
   internalBytes,
+  internalSampledAt,
   loading,
 }: {
   sd: StorageInfoType | null;
   internalBytes: number | null;
+  internalSampledAt: number | null;
   loading: boolean;
 }) {
   const total = sd?.total_space ?? null;
@@ -418,7 +485,7 @@ function StorageCard({
             <Metric label="Used" value={used != null ? formatBytes(used) : "—"} />
             <Metric label="Free" value={free != null ? formatBytes(free) : "—"} />
             <Metric
-              label="/int"
+              label={internalSampledAt ? "/int · " + formatRelative(internalSampledAt) : "/int"}
               value={internalBytes != null ? formatBytes(internalBytes) : "—"}
             />
           </div>

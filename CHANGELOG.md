@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-20
+
+### Added
+- A front-facing 3D Flipper on the Dashboard with rotation, an expanded view, motion controls, and Ivory, Black, and Transparent finishes. The preview is on by default and respects saved preferences and reduced motion.
+- Back up SD card and internal files from the Dashboard. Preview restore changes, review conflicts, and confirm replacements before writing.
+
+### Changed
+- GPIO Watch bench shows readings at their physical pin positions and plots up to three inputs using the selected accent color.
+- Load views and app icons on demand, reduce idle device queries, and encode screen recordings in a worker.
+
+### Fixed
+- Keep late responses from a previous device or folder out of the active view and protect unsaved settings edits during refresh.
+
 ## [0.4.7] — 2026-12-14
 
 ### Added
@@ -254,7 +267,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Basic file browser and device info.
 - Initial Tauri v2 scaffolding.
 
-[Unreleased]: https://github.com/fuckmaz/FlipperUI/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/fuckmaz/FlipperUI/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.5.0
 [0.4.7]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.7
 [0.4.6]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.6
 [0.4.5]: https://github.com/fuckmaz/FlipperUI/releases/tag/v0.4.5

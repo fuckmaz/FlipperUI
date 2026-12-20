@@ -176,6 +176,7 @@ function Row({
 }) {
   const setError = useFlipperStore((s) => s.setIrError);
   const setEntries = useFlipperStore((s) => s.setIrEntries);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
 
   const [renaming, setRenaming] = useState(false);
@@ -243,6 +244,7 @@ function Row({
       const newName = nextDuplicateName(entry.name, existingNames);
       const newPath = `${parent}/${newName}`;
       const b64 = await storageRead(entry.path);
+      if (!isCurrent()) return;
       await storageWrite(newPath, b64);
       const duplicate: IrEntry = {
         ...entry,
@@ -266,7 +268,7 @@ function Row({
       okLabel: "Delete",
       cancelLabel: "Cancel",
     });
-    if (!ok) return;
+    if (!ok || !isCurrent()) return;
     setBusy("delete");
     try {
       await storageDelete(entry.path, false);

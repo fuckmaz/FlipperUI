@@ -29,6 +29,7 @@ export function usePreloadLibraries(): void {
   useEffect(() => {
     if (!deviceUid) return;
     let cancelled = false;
+    const initial = useFlipperStore.getState();
     Promise.all([
       loadSubghzCache(deviceUid).catch(() => null),
       loadInfraredCache(deviceUid).catch(() => null),
@@ -37,13 +38,20 @@ export function usePreloadLibraries(): void {
       loadBadUsbCache(deviceUid).catch(() => null),
       loadAppsCache(deviceUid).catch(() => null),
     ]).then(([subghz, ir, nfc, rfid, badusb, apps]) => {
-      if (cancelled) return;
-      if (subghz) setSubghz(subghz.entries);
-      if (ir) setIr(ir.entries);
-      if (nfc) setNfc(nfc.entries);
-      if (rfid) setRfid(rfid.entries);
-      if (badusb) setBadUsb(badusb.entries);
-      if (apps) setApps(apps.entries);
+      if (cancelled || !initial.isCurrentSession()) return;
+      const live = useFlipperStore.getState();
+      const damaged = Object.entries({ subghz, ir, nfc, rfid, badusb, apps })
+        .filter(([, cache]) => cache?.quarantined?.length)
+        .map(([family]) => family);
+      if (damaged.length) live.setError(
+        "Invalid cached records skipped in " + damaged.join(", ") + ". Open the library and rescan."
+      );
+      if (subghz && live.subghzEntries === initial.subghzEntries) setSubghz(subghz.entries);
+      if (ir && live.irEntries === initial.irEntries) setIr(ir.entries);
+      if (nfc && live.nfcEntries === initial.nfcEntries) setNfc(nfc.entries);
+      if (rfid && live.rfidEntries === initial.rfidEntries) setRfid(rfid.entries);
+      if (badusb && live.badusbEntries === initial.badusbEntries) setBadUsb(badusb.entries);
+      if (apps && live.appEntries === initial.appEntries) setApps(apps.entries);
     });
     return () => {
       cancelled = true;

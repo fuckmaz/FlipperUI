@@ -46,7 +46,7 @@ class FakeStorage {
 
 const cache = (name) => ({
   scannedAt: 1,
-  entries: [{ path: `/ext/${name}` }],
+  entries: [{ path: `/ext/${name}`, name, size: 2, root: "/ext", has_raw: false }],
 });
 
 test("warm reads clone only the selected family and isolate nested entries", async (t) => {
@@ -210,4 +210,21 @@ test("clears are family-scoped and device namespaces never bleed", async () => {
   assert.equal(await repository.load("alpha", "nfc"), null);
   assert.equal((await repository.load("alpha", "rfid")).entries.length, 1);
   assert.equal((await repository.load("beta", "nfc")).entries.length, 1);
+});
+
+test("invalid family records, nested IR signals and corrupt icons are isolated", async () => {
+  const valid = { name: "ok", path: "/ext/ok", size: 2, mtime: null };
+  const broken = { path: "/ext/missing" };
+  const storage = new FakeStorage({ version: 2, devices: { A: { families: {
+    nfc: { scannedAt: 1, entries: [broken, valid] },
+    infrared: { entries: [{...valid, signals: [null]}, {...valid, signals: []}] },
+    apps: { entries: [], icons: { x: { icon: "!", mtime: 1 }, y: { icon: null, mtime: 1 } } },
+  } } } });
+  const repo = new LibraryCacheRepository(storage);
+  const result = await repo.load("A", "nfc");
+  assert.deepEqual(result.entries, [valid]);
+  assert.deepEqual(result.quarantined, [broken]);
+  assert.equal((await repo.load("A", "infrared")).entries.length, 1);
+  assert.deepEqual(Object.keys((await repo.load("A", "apps")).icons), ["y"]);
+  assert.equal(storage.saves, 0);
 });

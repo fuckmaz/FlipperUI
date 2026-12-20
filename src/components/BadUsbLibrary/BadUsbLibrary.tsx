@@ -20,6 +20,7 @@ const BadUsbEditorModal = lazy(() =>
 
 export function BadUsbLibrary() {
   const isConnected = useFlipperStore((s) => s.isConnected);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
   const entries = useFlipperStore((s) => s.badusbEntries);
   const scanning = useFlipperStore((s) => s.badusbScanning);
@@ -78,7 +79,7 @@ export function BadUsbLibrary() {
           await updateSettings({ badusb: { excludedDirs: next } });
         },
       );
-      if (effective === null) return;
+      if (effective === null || !isCurrent()) return;
       const list = await badusbScan(
         USB_ROOT,
         KB_ROOT,
@@ -86,6 +87,7 @@ export function BadUsbLibrary() {
         entries,
         setProgress,
       );
+      if (!isCurrent()) return;
       setEntries(list);
       if (deviceUid) {
         await saveBadUsbCache(deviceUid, list).catch(() => {});
@@ -123,6 +125,11 @@ export function BadUsbLibrary() {
   }, [entries]);
 
   const filtered = useMemo(() => {
+    // A global result identifies a single file even when names repeat.
+    if (query.startsWith("/")) {
+      const match = entries.find((e) => e.path === query);
+      if (match) return [match];
+    }
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (kindFilter && e.kind !== kindFilter) return false;

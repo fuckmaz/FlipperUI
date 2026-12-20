@@ -57,7 +57,7 @@ export function Toolbar() {
     <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-flipper/60 bg-panel/30 min-h-[34px]">
       <button
         onClick={() => void upload()}
-        disabled={isDeleting}
+        disabled={isDeleting || isLoading}
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs bg-surface hover:bg-elevated text-primary disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors shrink-0"
       >
         <Upload size={13} />
@@ -71,7 +71,7 @@ export function Toolbar() {
             ref={inputRef}
             value={folderName}
             onChange={(e) => setFolderName(e.target.value)}
-            disabled={isDeleting}
+            disabled={isDeleting || isLoading}
             onKeyDown={(e) => {
               if (e.key === "Enter") confirmCreate();
               if (e.key === "Escape") cancelCreate();
@@ -81,7 +81,7 @@ export function Toolbar() {
           />
           <button
             onClick={confirmCreate}
-            disabled={isDeleting}
+            disabled={isDeleting || isLoading}
             className="p-1 text-success hover:text-success/80 rounded"
             title="Create"
           >
@@ -98,7 +98,7 @@ export function Toolbar() {
       ) : (
         <button
           onClick={startCreate}
-          disabled={isDeleting}
+          disabled={isDeleting || isLoading}
           className="flex items-center gap-1.5 px-2.5 py-1 text-xs bg-surface hover:bg-elevated text-primary disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors shrink-0"
         >
           <FolderPlus size={13} />

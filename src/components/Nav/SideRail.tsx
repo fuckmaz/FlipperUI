@@ -121,11 +121,11 @@ export function SideRail() {
     <nav
       aria-label="Primary navigation"
       className={[
-        "flex flex-col justify-between shrink-0 bg-panel border-r border-border-subtle py-2 transition-[width] duration-200 ease-out",
+        "flex min-h-0 flex-col justify-between shrink-0 bg-panel border-r border-border-subtle py-2 transition-[width] duration-200 ease-out",
         expanded ? "w-48 items-stretch px-2" : "w-14 items-center",
       ].join(" ")}
     >
-      <div className={expanded ? "flex flex-col gap-1" : "flex flex-col items-center gap-1"}>
+      <div className={`min-h-0 overflow-y-auto flex flex-col gap-1 [&>button]:shrink-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${expanded ? "" : "items-center"}`}>
         <RailToggle expanded={expanded} onToggle={() => setExpanded((v) => !v)} />
         {TOP_ITEMS.map(renderItem)}
       </div>

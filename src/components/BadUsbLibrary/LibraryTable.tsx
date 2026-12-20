@@ -190,6 +190,7 @@ function Row({
 }) {
   const setError = useFlipperStore((s) => s.setBadUsbError);
   const setEntries = useFlipperStore((s) => s.setBadUsbEntries);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
 
   const [renaming, setRenaming] = useState(false);
@@ -212,7 +213,7 @@ function Row({
         defaultPath: entry.name,
         filters: [{ name: "Duckyscript", extensions: ["txt"] }],
       });
-      if (!savePath) return;
+      if (!savePath || !isCurrent()) return;
       const b64 = await storageRead(entry.path);
       await writeFile(savePath, base64ToUint8Array(b64));
     } catch (e) {
@@ -273,6 +274,7 @@ function Row({
       const newName = nextDuplicateName(entry.name, existingNames);
       const newPath = `${parent}/${newName}`;
       const b64 = await storageRead(entry.path);
+      if (!isCurrent()) return;
       await storageWrite(newPath, b64);
       const duplicate: BadUsbEntry = {
         ...entry,
@@ -295,7 +297,7 @@ function Row({
       okLabel: "Delete",
       cancelLabel: "Cancel",
     });
-    if (!ok) return;
+    if (!ok || !isCurrent()) return;
     setBusy("delete");
     try {
       await storageDelete(entry.path, false);

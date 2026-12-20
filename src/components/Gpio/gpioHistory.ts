@@ -19,3 +19,22 @@ export function appendBoundedGpioSample(
   const retainedStart = Math.max(0, samples.length - limit + 1);
   return [...samples.slice(retainedStart), value];
 }
+
+// The x-axis is sample order. Serial latency makes the requested interval
+// unsuitable for deriving the actual duration of a capture.
+export function sampleTrace(samples: readonly GpioSample[]) {
+  let changes = 0;
+  let path = "";
+  samples.forEach((value, i) => {
+    const y = value ? 5 : 39;
+    if (i === 0) path = `M0 ${y}`;
+    else {
+      path += `H${((i * 280) / (samples.length - 1)).toFixed(2)}`;
+      if (samples[i - 1] !== value) {
+        changes++;
+        path += `V${y}`;
+      }
+    }
+  });
+  return { changes, path };
+}

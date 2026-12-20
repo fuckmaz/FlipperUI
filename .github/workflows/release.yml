@@ -27,11 +27,11 @@ jobs:
           # Use the same Intel hosts and explicit Rust targets as CI.
           - platform: macos-26-intel
             rust_target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin"
+            args: "--ci --target aarch64-apple-darwin"
             label: macOS-AppleSilicon
           - platform: macos-26-intel
             rust_target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
+            args: "--ci --target x86_64-apple-darwin"
             label: macOS-Intel
           # ubuntu-22.04 keeps the generated packages compatible with older
           # glibc versions. Keep Tauri CLI >=2.11.4: older versions produce a
@@ -78,6 +78,10 @@ jobs:
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Ad hoc sign the Mac app before creating the DMG
+        if: runner.os == 'macOS'
+        run: echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
 
       - name: Build bundles and upload workflow artifacts
         uses: tauri-apps/tauri-action@v1

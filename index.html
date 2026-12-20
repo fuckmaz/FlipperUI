@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/flipperui-icon.svg" />
+    <link rel="icon" type="image/png" href="/flipperui-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>FlipperUI</title>
     <style>
@@ -32,6 +32,15 @@
         font-size: 13px;
         letter-spacing: 0.02em;
       }
+      .boot-retry {
+        visibility: hidden;
+        color: #e4e4e7;
+        animation: show-retry 0s 8s forwards;
+        text-align: center;
+        font-size: 13px;
+      }
+      .boot-retry a { color: #ff9a32; }
+      @keyframes show-retry { to { visibility: visible; } }
       @keyframes app-boot-spin {
         to { transform: rotate(360deg); }
       }
@@ -43,6 +52,9 @@
       <div class="app-boot">
         <div class="app-boot-spinner"></div>
         <div class="app-boot-label">Loading FlipperUI…</div>
+        <div class="boot-retry" role="alert">
+          The main interface has not started. <a href="./index.html">Retry loading</a>
+        </div>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>

@@ -1,34 +1,27 @@
-// Layout knobs for the GPIO board view.
-//
-// These were live "tweaks" in the design prototype. They are fixed module
-// constants here — promote any of them to a user setting if the need appears.
+import type { GpioPinName, GpioPinState, GpioPull } from "../../types/gpio";
+import type { GpioSample } from "./gpioHistory";
 
-/** Pad silhouette in the header. `square` is the shipped default. */
-export type PadShape = "square" | "octagon" | "circle";
-
-export const PAD_SHAPE: PadShape = "square";
-
-/**
- * Width of the gap between the two physical pin banks, expressed in pin
- * widths. The Flipper's header splits after pin 8.
- */
-export const BANK_GAP = 6;
-
-/** Header pin number the bank gap follows. */
-export const BANK_GAP_AFTER_PIN = 8;
-
-/** Show the alternate-function hint (`SPI MOSI`, …) on each control card. */
-export const SHOW_ALT_HINTS = true;
-
-/** Columns in the control-card grid. */
-export const CARD_COLUMNS = 4;
-
-/** Maximum number of entries retained in the recent-activity log. */
 export const LOG_LIMIT = 40;
+export const SAMPLE_HISTORY = 50;
+export const CHANNELS = 3;
+export type PinState = GpioPinState & {
+  // Firmware cannot report the pull configuration. Only display acknowledged changes.
+  pull: GpioPull | null;
+  history: GpioSample[];
+};
+export type PinMap = Partial<Record<GpioPinName, PinState>>;
 
-/**
- * `clip-path` for the octagon pad shape. Unused while `PAD_SHAPE` is
- * `"square"`, but kept so switching the constant is a one-line change.
- */
-export const OCTAGON_CLIP_PATH =
-  "polygon(30% 0%,70% 0%,100% 30%,100% 70%,70% 100%,30% 100%,0% 70%,0% 30%)";
+// Two banks on the same 26.6-unit pitch, with six empty positions between banks.
+export function socketCenter(number: number) {
+  return 210 + (number - 1 + (number > 8 ? 6 : 0)) * 26.6;
+}
+
+export function toggleChannel(watched: GpioPinName[], pin: GpioPinName) {
+  if (watched.includes(pin)) return watched.filter((name) => name !== pin);
+  return watched.length < CHANNELS ? [...watched, pin] : watched;
+}
+
+export function inputChannels(pins: PinMap, previous: GpioPinName[] | null) {
+  const preferred: GpioPinName[] = previous ?? ["PA7", "PB3", "PC1"];
+  return preferred.filter((pin) => pins[pin]?.mode === "input");
+}

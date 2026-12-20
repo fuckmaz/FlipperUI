@@ -22,7 +22,7 @@ export interface AppSettings {
     lastCheckedAt: string | null;
     lastNotifiedVersion: string | null;
   };
-  appearance: { appIcon: string; themeAccent: string };
+  appearance: { appIcon: string; themeAccent: string; dashboard3D: boolean };
   screenStream: { screenshotDir: string | null; gifDir: string | null; controlZoom: number };
   connection: {
     transport: "usb" | "ble";
@@ -72,7 +72,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     lastCheckedAt: null,
     lastNotifiedVersion: null,
   },
-  appearance: { appIcon: "default", themeAccent: "#ff8300" },
+  appearance: { appIcon: "default", themeAccent: "#ff8300", dashboard3D: true },
   screenStream: { screenshotDir: null, gifDir: null, controlZoom: 100 },
   connection: {
     transport: "usb",
@@ -145,7 +145,7 @@ const SETTINGS_RULES: { readonly [K in keyof AppSettings]: ValidationRule } = {
     lastCheckedAt: isNullableTimestamp,
     lastNotifiedVersion: isNullableString(64),
   },
-  appearance: { appIcon: isIdentifier, themeAccent: isAccent },
+  appearance: { appIcon: isIdentifier, themeAccent: isAccent, dashboard3D: isBoolean },
   screenStream: {
     screenshotDir: isNullableString(4096),
     gifDir: isNullableString(4096),
@@ -300,6 +300,7 @@ export function sanitizeSettings(value: unknown): AppSettings {
         : DEFAULT_SETTINGS.updates.lastNotifiedVersion,
     },
     appearance: {
+      dashboard3D: booleanOr(appearance.dashboard3D, DEFAULT_SETTINGS.appearance.dashboard3D),
       appIcon: isIdentifier(appearance.appIcon)
         ? (appearance.appIcon as string)
         : DEFAULT_SETTINGS.appearance.appIcon,
@@ -408,6 +409,20 @@ function migrateToCurrent(
   }
 
   if (strict) {
+    // Older v1 exports predate the dashboard preference.
+    if (
+      isRecord(settings) &&
+      isRecord(settings.appearance) &&
+      !hasOwn(settings.appearance, "dashboard3D")
+    ) {
+      settings = {
+        ...settings,
+        appearance: {
+          ...settings.appearance,
+          dashboard3D: DEFAULT_SETTINGS.appearance.dashboard3D,
+        },
+      };
+    }
     // Exports made before button zoom are otherwise complete v1 documents.
     if (
       isRecord(settings) &&

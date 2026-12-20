@@ -17,6 +17,7 @@ const RFID_ROOT = "/ext/lfrfid";
 
 export function RfidLibrary() {
   const isConnected = useFlipperStore((s) => s.isConnected);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
   const entries = useFlipperStore((s) => s.rfidEntries);
   const scanning = useFlipperStore((s) => s.rfidScanning);
@@ -75,8 +76,9 @@ export function RfidLibrary() {
           await updateSettings({ rfid: { excludedDirs: next } });
         },
       );
-      if (effective === null) return;
+      if (effective === null || !isCurrent()) return;
       const list = await rfidScan(RFID_ROOT, effective, entries, setProgress);
+      if (!isCurrent()) return;
       setEntries(list);
       if (deviceUid) {
         await saveRfidCache(deviceUid, list).catch(() => {});
@@ -93,6 +95,7 @@ export function RfidLibrary() {
     }
   }, [
     scanning,
+    isCurrent,
     setError,
     setScanning,
     setProgress,
@@ -116,7 +119,7 @@ export function RfidLibrary() {
       if (uploadedPaths.length === 0) return;
       try {
         const parsed = await rfidParsePaths(uploadedPaths);
-        if (parsed.length === 0) return;
+        if (!isCurrent() || parsed.length === 0) return;
         const current = useFlipperStore.getState().rfidEntries;
         const byPath = new Map(current.map((e) => [e.path, e]));
         for (const e of parsed) byPath.set(e.path, e);
@@ -130,7 +133,7 @@ export function RfidLibrary() {
         setError(`Couldn't parse uploaded files: ${(e as Error).message || String(e)}`);
       }
     },
-    [deviceUid, setEntries, setError],
+    [deviceUid, isCurrent, setEntries, setError],
   );
 
   const { isDragOver, uploadingCount, openFilePicker, dropZoneHandlers } =
@@ -152,6 +155,11 @@ export function RfidLibrary() {
   }, [entries]);
 
   const filtered = useMemo(() => {
+    // A global result identifies a single file even when names repeat.
+    if (query.startsWith("/")) {
+      const match = entries.find((e) => e.path === query);
+      if (match) return [match];
+    }
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (keyTypeFilter && e.key_type !== keyTypeFilter) return false;

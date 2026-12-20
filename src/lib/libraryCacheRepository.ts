@@ -12,6 +12,8 @@ export const LIBRARY_CACHE_VERSION = 2;
 const DOCUMENT_KEY = "document";
 
 export interface BasicLibraryCache<Entry> {
+  /** Kept out of views and RPC payloads until the next successful rescan. */
+  quarantined?: unknown[];
   scannedAt: number;
   entries: Entry[];
 }
@@ -253,13 +255,47 @@ function normalizeFamilies(raw: Record<string, unknown>): Partial<LibraryCacheFa
   return families;
 }
 
+const nullableStrings = [
+  "md5", "category", "protocol", "preset", "key", "modulation", "device_type",
+  "uid", "atqa", "sak", "mifare_type", "key_type", "data", "comment",
+];
+
+function validEntry(family: LibraryCacheFamily, row: unknown): boolean {
+  if (!isRecord(row) || typeof row.name !== "string" || !row.name ||
+      typeof row.path !== "string" || !row.path.startsWith("/") ||
+      row.path.split("/").slice(1).some((part) => !part || part === "." || part === "..")) return false;
+  if (nullableStrings.some((k) => row[k] != null && typeof row[k] !== "string")) return false;
+  if (["frequency", "bit", "te", "mtime", "size"].some((k) =>
+    row[k] != null && !Number.isFinite(row[k]))) return false;
+  if (family === "infrared") {
+    return Array.isArray(row.signals) && row.signals.every((signal) =>
+      isRecord(signal) && typeof signal.name === "string" && typeof signal.kind === "string" &&
+      ["address", "command", "protocol"].every((k) => signal[k] == null || typeof signal[k] === "string") &&
+      ["frequency", "duty_cycle"].every((k) => signal[k] == null || Number.isFinite(signal[k])));
+  }
+  if (family === "subghz") {
+    const pos = row.coordinates;
+    return typeof row.has_raw === "boolean" && (pos == null ||
+      (isRecord(pos) && Number.isFinite(pos.lat) && Number.isFinite(pos.lon)));
+  }
+  if (!Number.isSafeInteger(row.size) || Number(row.size) < 0) return false;
+  if (family === "apps") return typeof row.root === "string";
+  if (family === "badusb") return typeof row.kind === "string" && Number.isSafeInteger(row.line_count);
+  return true;
+}
+
 function normalizeCache<K extends LibraryCacheFamily>(
   family: K,
   raw: unknown,
 ): LibraryCacheFamilies[K] | null {
   if (!isRecord(raw) || !Array.isArray(raw.entries)) return null;
   const scannedAt = finiteNumber(raw.scannedAt) ?? 0;
-  const base = { scannedAt, entries: clone(raw.entries) };
+  const entries: unknown[] = [];
+  const quarantined: unknown[] = Array.isArray(raw.quarantined) ? clone(raw.quarantined) : [];
+  for (const row of raw.entries) {
+    (validEntry(family, row) ? entries : quarantined).push(row);
+  }
+  const base = { scannedAt, entries: clone(entries), ...(quarantined.length ? { quarantined } : {}) };
   if (family === "apps") {
     return {
       ...base,
@@ -355,7 +391,21 @@ function stringArray(value: unknown): string[] {
 }
 
 function stringKeyedRecord(value: unknown): Record<string, AppIconEntry> {
-  return isRecord(value) ? (clone(value) as Record<string, AppIconEntry>) : {};
+  if (!isRecord(value)) return {};
+  const icons: Record<string, AppIconEntry> = {};
+  for (const [path, entry] of Object.entries(value)) {
+    if (!isRecord(entry) || (entry.mtime !== null && !Number.isFinite(entry.mtime))) continue;
+    if (entry.icon !== null) {
+      if (typeof entry.icon !== "string" || entry.icon.length > 44) continue;
+      try {
+        if (atob(entry.icon).length < 20) continue;
+      } catch {
+        continue;
+      }
+    }
+    icons[path] = clone(entry) as unknown as AppIconEntry;
+  }
+  return icons;
 }
 
 function clone<T>(value: T): T {

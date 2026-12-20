@@ -309,3 +309,27 @@ test("support bundle is bounded and excludes identifiers, paths, details, payloa
     assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
   }
 });
+
+test("internal usage is session-scoped, invalidated on writes and refreshed manually", async () => {
+  const { service, calls, scheduler } = telemetryHarness();
+  const snapshots = [];
+  service.subscribe(() => snapshots.push(service.getSnapshot()));
+  service.setConnection("device-a");
+  await service.refresh();
+  assert.ok(snapshots.some(s => s.power && s.storage && s.internalBytes === null));
+  for (let i=0; i<10; i++) {
+    scheduler.fire(30_000);
+    await service.refresh();
+  }
+  assert.equal(calls.internal, 1);
+  service.invalidateInternal();
+  assert.equal(service.getSnapshot().internalBytes, null);
+  await service.refresh();
+  assert.equal(calls.internal, 2);
+  await service.refresh(false, true);
+  assert.equal(calls.internal, 3);
+  service.setConnection("device-b");
+  await service.refresh();
+  assert.equal(calls.internal, 4);
+  service.dispose();
+});

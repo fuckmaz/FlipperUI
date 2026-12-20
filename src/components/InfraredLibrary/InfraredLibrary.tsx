@@ -14,6 +14,7 @@ const IR_ROOT = "/ext/infrared";
 
 export function InfraredLibrary() {
   const isConnected = useFlipperStore((s) => s.isConnected);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
   const entries = useFlipperStore((s) => s.irEntries);
   const scanning = useFlipperStore((s) => s.irScanning);
@@ -73,8 +74,9 @@ export function InfraredLibrary() {
           await updateSettings({ infrared: { excludedDirs: next } });
         },
       );
-      if (effective === null) return;
+      if (effective === null || !isCurrent()) return;
       const list = await infraredScan(IR_ROOT, effective, entries, setProgress);
+      if (!isCurrent()) return;
       setEntries(list);
       if (deviceUid) {
         await saveInfraredCache(deviceUid, list).catch(() => {});
@@ -110,6 +112,11 @@ export function InfraredLibrary() {
   }, [entries]);
 
   const filtered = useMemo(() => {
+    // A global result identifies a single file even when names repeat.
+    if (query.startsWith("/")) {
+      const match = entries.find((e) => e.path === query);
+      if (match) return [match];
+    }
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (protocolFilter) {

@@ -1,6 +1,6 @@
 [package]
 name = "flipperui"
-version = "0.4.7"
+version = "0.5.0"
 description = "FlipperUI - A Tauri-based Flipper Zero file-manager and Signal-Library"
 authors = ["maz"]
 edition = "2021"

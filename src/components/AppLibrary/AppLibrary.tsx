@@ -6,12 +6,11 @@ import { useFlipperStore } from "../../store/useFlipperStore";
 import {
   appsCancelScan,
   appsParsePaths,
-  appsReadIcon,
   appsScan,
   storageWriteFromLocal,
 } from "../../lib/tauri";
 import { loadSettings, subscribeSettings } from "../../lib/settings";
-import { loadAppsCache, saveAppIcons, saveAppsCache } from "../../lib/appsCache";
+import { loadAppsCache, saveAppsCache } from "../../lib/appsCache";
 import { notify } from "../../lib/notify";
 import { commandErrorMessage, isCommandCancelled } from "../../lib/commandError";
 import { LibraryToolbar } from "./LibraryToolbar";
@@ -22,6 +21,7 @@ const DEFAULT_ROOT = "/ext/apps";
 
 export function AppLibrary() {
   const isConnected = useFlipperStore((s) => s.isConnected);
+  const isCurrent = useFlipperStore((s) => s.isCurrentSession);
   const deviceUid = useFlipperStore((s) => s.deviceInfo?.hardware_uid ?? null);
   const entries = useFlipperStore((s) => s.appEntries);
   const scanning = useFlipperStore((s) => s.appsScanning);
@@ -31,7 +31,7 @@ export function AppLibrary() {
   const setProgress = useFlipperStore((s) => s.setAppsProgress);
   const setError = useFlipperStore((s) => s.setAppsError);
   const setAppIcons = useFlipperStore((s) => s.setAppIcons);
-  const setAppIcon = useFlipperStore((s) => s.setAppIcon);
+  const [iconsReady, setIconsReady] = useState(false);
 
   const [excludedDirs, setExcludedDirs] = useState<string[]>([]);
   const [extraDirs, setExtraDirs] = useState<string[]>([]);
@@ -65,60 +65,22 @@ export function AppLibrary() {
   useEffect(() => {
     if (!deviceUid) return;
     let cancelled = false;
+    const before = useFlipperStore.getState();
     loadAppsCache(deviceUid).then((cache) => {
-      if (cancelled || !cache) return;
+      if (cancelled || !cache || !before.isCurrentSession()) return;
+      const live = useFlipperStore.getState();
       setCacheScannedAt(cache.scannedAt);
-      if (useFlipperStore.getState().appEntries.length === 0) {
+      if (live.appEntries === before.appEntries && !live.appEntries.length) {
         setEntries(cache.entries);
       }
-      // Hydrate icons from the persisted cache — any entries still missing
-      // an icon (or whose mtime advanced since last fetch) will be picked up
-      // by the prefetch effect below.
-      setAppIcons(cache.icons ?? {});
+      setAppIcons({ ...cache.icons, ...live.appIcons });
+    }).catch(() => {
+      if (!cancelled) setError("Could not read the app cache. Rescan to rebuild it.");
+    }).finally(() => {
+      if (!cancelled) setIconsReady(true);
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [deviceUid, setEntries, setAppIcons]);
-
-  // Background icon prefetch: for any entry whose mtime moved past the
-  // cached icon's mtime (or that has no cached icon), read the .fap and
-  // extract the embedded 10x10 bitmap. Serial by design — the Rust side
-  // holds the client mutex for the duration of each read, and interleaving
-  // with user-initiated RPC would mean one icon takes ~1s on a 230400-baud
-  // link. User actions naturally queue behind each fetch via the mutex.
-  useEffect(() => {
-    if (!deviceUid || entries.length === 0) return;
-    let cancelled = false;
-
-    const run = async () => {
-      for (const entry of entries) {
-        if (cancelled) return;
-        const cached = useFlipperStore.getState().appIcons[entry.path];
-        if (cached && cached.mtime === entry.mtime) continue;
-        if (!useFlipperStore.getState().isConnected) return;
-        try {
-          const icon = await appsReadIcon(entry.path);
-          if (cancelled) return;
-          setAppIcon(entry.path, { icon, mtime: entry.mtime });
-          // Persist after each fetch — if the user navigates away or the
-          // device drops mid-prefetch, we keep whatever we already got.
-          const snapshot = useFlipperStore.getState().appIcons;
-          await saveAppIcons(deviceUid, snapshot).catch(() => {});
-        } catch {
-          // Per-file failure shouldn't block the rest of the queue. A CLI-
-          // mode switch, disconnect, or transient RPC error will just skip
-          // this entry; the next mount will retry.
-          if (cancelled) return;
-        }
-      }
-    };
-
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, [deviceUid, entries, setAppIcon]);
+    return () => { cancelled = true; };
+  }, [deviceUid, setEntries, setAppIcons, setError]);
 
   const roots = useMemo(() => {
     const set = new Set<string>([DEFAULT_ROOT, ...extraDirs]);
@@ -132,6 +94,7 @@ export function AppLibrary() {
     setProgress({ scanned: 0, total: 0, current_path: "" });
     try {
       const list = await appsScan(roots, excludedDirs, entries, setProgress);
+      if (!isCurrent()) return;
       setEntries(list);
       if (deviceUid) {
         await saveAppsCache(deviceUid, list).catch(() => {});
@@ -148,6 +111,7 @@ export function AppLibrary() {
     }
   }, [
     scanning,
+    isCurrent,
     setError,
     setScanning,
     setProgress,
@@ -188,7 +152,7 @@ export function AppLibrary() {
       if (uploadedPaths.length === 0) return;
       try {
         const parsed = await appsParsePaths(uploadedPaths, roots);
-        if (parsed.length === 0) return;
+        if (!isCurrent() || parsed.length === 0) return;
         const current = useFlipperStore.getState().appEntries;
         const byPath = new Map(current.map((e) => [e.path, e]));
         for (const e of parsed) byPath.set(e.path, e);
@@ -202,7 +166,7 @@ export function AppLibrary() {
         setError(`Couldn't parse installed apps: ${(e as Error).message || String(e)}`);
       }
     },
-    [deviceUid, roots, setEntries, setError],
+    [deviceUid, isCurrent, roots, setEntries, setError],
   );
 
   const installMany = useCallback(
@@ -217,17 +181,18 @@ export function AppLibrary() {
       const uploaded: string[] = [];
       try {
         for (const p of faps) {
+          if (!isCurrent()) return;
           const remote = await installFap(p);
           if (remote) uploaded.push(remote);
         }
-        await mergeInstalled(uploaded);
+        if (isCurrent()) await mergeInstalled(uploaded);
       } catch (e) {
         setError(`Install failed: ${(e as Error).message || String(e)}`);
       } finally {
         setInstallingCount(0);
       }
     },
-    [installFap, mergeInstalled, setError],
+    [installFap, isCurrent, mergeInstalled, setError],
   );
 
   // Drag-and-drop .fap install
@@ -273,6 +238,11 @@ export function AppLibrary() {
   }, [entries]);
 
   const filtered = useMemo(() => {
+    // A global result identifies a single file even when names repeat.
+    if (query.startsWith("/")) {
+      const match = entries.find((e) => e.path === query);
+      if (match) return [match];
+    }
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (categoryFilter && e.category !== categoryFilter) return false;
@@ -318,7 +288,7 @@ export function AppLibrary() {
       {entries.length === 0 && !scanning ? (
         <EmptyState onScan={runScan} roots={roots} />
       ) : (
-        <LibraryTable entries={filtered} allEntries={entries} />
+        <LibraryTable entries={filtered} allEntries={entries} iconsReady={iconsReady && !scanning && !installingCount} />
       )}
 
       {isDragOver && (

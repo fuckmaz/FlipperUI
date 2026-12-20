@@ -39,6 +39,9 @@ export function applyAccentColor(hex: string): void {
   const normalized = normalizeHex(hex) ?? FLIPPER_ORANGE;
   const root = document.documentElement;
   root.style.setProperty("--color-accent", normalized);
+  const { bright, ink } = signalColors(normalized);
+  root.style.setProperty("--gpio-signal", bright);
+  root.style.setProperty("--gpio-ink", ink);
   root.style.setProperty("--color-accent-hover", shiftLightness(normalized, 0.08));
   root.style.setProperty("--color-accent-dim", shiftLightness(normalized, -0.08));
 }
@@ -123,4 +126,26 @@ function hslToRgb(h: number, s: number, l: number) {
     g: conv(h) * 255,
     b: conv(h - 1 / 3) * 255,
   };
+}
+
+// Keep the selected hue. Lift very dark accents for dark instruments and
+// shade bright ones for the ivory shell. The digits use the opposite ink.
+export function signalColors(hex: string) {
+  const { r, g, b } = hexToRgb(hex);
+  const channel = (x: number) => {
+    const v = x / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  function adjust(lighten: boolean) {
+    for (let i = 0; i <= 20; i++) {
+      const mix = (x: number) => Math.round(x + (((lighten ? 255 : 0) - x) * i) / 20);
+      const red = mix(r),
+        green = mix(g),
+        blue = mix(b);
+      const luminance = 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue);
+      if (lighten ? luminance >= 0.31 : luminance <= 0.13) return rgbToHex(red, green, blue);
+    }
+    return lighten ? "#ffffff" : "#000000";
+  }
+  return { bright: adjust(true), ink: adjust(false) };
 }

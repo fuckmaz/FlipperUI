@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { useFlipperStore } from "../src/store/useFlipperStore.ts";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import {
-  cliStart, cliStop, screenStreamStart, screenStreamStop, screenUnlock, storageList,
+  listPorts, cliStart, cliStop, screenStreamStart, screenStreamStop, screenUnlock, storageList,
 } from "../src/lib/tauri.ts";
 
 function recordCommands(t, handler) {
@@ -54,4 +55,30 @@ test("rapid navigation serializes both modes and recovers after a failed stop", 
   assert.deepEqual(commands, [
     "cli_start", "cli_stop", "screen_stream_start", "screen_unlock", "screen_stream_stop",
   ]);
+});
+
+test("port enumeration shares pending requests and recovers after failure", async (t) => {
+  const request = Promise.withResolvers();
+  let first = true;
+  const commands = recordCommands(t, () => first ? request.promise : []);
+  const a = listPorts();
+  const b = listPorts();
+  assert.equal(a, b);
+  request.reject(new Error("busy"));
+  await assert.rejects(a, /busy/);
+  first = false;
+  assert.deepEqual(await listPorts(), []);
+  assert.deepEqual(commands, ["list_ports", "list_ports"]);
+});
+
+test("a queued file request cannot run against a replacement device", async (t) => {
+  const barrier = Promise.withResolvers();
+  const commands = recordCommands(t, () => barrier.promise);
+  const stop = screenStreamStop();
+  const read = storageList("/ext");
+  useFlipperStore.getState().setConnected({ hardware_uid: "new" });
+  barrier.resolve();
+  await stop;
+  await assert.rejects(read, /Connection changed/);
+  assert.deepEqual(commands, ["screen_stream_stop"]);
 });

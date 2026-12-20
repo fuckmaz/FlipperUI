@@ -5,6 +5,8 @@ use crate::flipper::transport::{Transport, TransportKind};
 pub struct FlipperClient {
     pub transport: Box<dyn Transport>,
     next_id: AtomicU32,
+    /// Single-use recovery preview ID and fingerprint, scoped to this connection.
+    pub(crate) restore_receipt: Option<(u64, [u8; 32])>,
 }
 
 impl FlipperClient {
@@ -12,6 +14,7 @@ impl FlipperClient {
         Self {
             transport,
             next_id: AtomicU32::new(1),
+            restore_receipt: None,
         }
     }
 
