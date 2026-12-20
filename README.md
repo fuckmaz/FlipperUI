@@ -39,7 +39,7 @@ FlipperUI is built for people who use their Flipper Zero often and want a deskto
 - **App library** for `.fap` files, including recursive app scans, categories, embedded icon extraction, drag-and-drop install, and launch/exit support.
 - **Live screen viewer** with real-time 128x64 display mirroring, keyboard/D-pad input, screenshots and built-in GIF recording.
 - **Serial CLI terminal** with streaming output, command history.
-- **Interactive Dashboard** with a rotatable 3D Flipper, device stats, library counts, and backup and restore. Choose Ivory, Black, or Transparent in the expanded view.
+- **Interactive Dashboard** with a rotatable 3D Flipper, device stats, library counts, and backup and restore. Choose **White(default)**, **Black**, or **Transparent** in the expanded view.
 - **GPIO Watch bench** with live readings at the physical pin positions and a history for up to three inputs.
 - **Desktop integration** with tray/menubar controls, OS notifications, app settings, and developer diagnostics for inspecting protobuf traffic.
 

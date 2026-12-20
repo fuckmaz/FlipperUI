@@ -6,6 +6,7 @@ import "./preview.css";
 
 const home = { yaw: 0, pitch: 0 };
 const hoverPeriod = 3.8;
+const finishLabel = (finish: Finish) => (finish === "Ivory" ? "White(default)" : finish);
 const tilt = (angle: number) => Math.max(-Math.PI / 2, Math.min(Math.PI / 2, angle));
 
 type PreviewProps = {
@@ -128,7 +129,7 @@ export default function DevicePreview({ uid, detected, unavailable }: PreviewPro
         ref={canvas}
         tabIndex={0}
         role="img"
-        aria-label={`${finish} Flipper Zero. Drag or use arrow keys to rotate. Double-click or press Home for the front view.`}
+        aria-label={`${finishLabel(finish)} Flipper Zero. Drag or use arrow keys to rotate. Double-click or press Home for the front view.`}
         title="Drag to rotate · Double-click for front view"
         onDoubleClick={reset}
         onKeyDown={(e) => {
@@ -230,7 +231,7 @@ export default function DevicePreview({ uid, detected, unavailable }: PreviewPro
                     }}
                   >
                     <i data-finish={f} />
-                    {f}
+                    {finishLabel(f)}
                   </button>
                 ))}
               </div>

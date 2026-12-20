@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.5.0] — 2026-12-20
 
 ### Added
-- A front-facing 3D Flipper on the Dashboard with rotation, an expanded view, motion controls, and Ivory, Black, and Transparent finishes. The preview is on by default and respects saved preferences and reduced motion.
+- A front-facing 3D Flipper on the Dashboard with rotation, an expanded view, motion controls, and White, Black, and Transparent finishes. The preview is on by default and respects saved preferences and reduced motion.
 - Back up SD card and internal files from the Dashboard. Preview restore changes, review conflicts, and confirm replacements before writing.
 
 ### Changed

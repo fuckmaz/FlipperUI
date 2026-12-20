@@ -335,6 +335,8 @@ async function checkDashboardPreview(page) {
   await button("Resume motion").waitFor();
   await button("Expand 3D device").click();
   await page.waitForSelector('dialog .fz-stage[style*="--fz-lift"]');
+  await button("White(default)").click();
+  await page.waitForSelector('dialog canvas[aria-label^="White(default) Flipper Zero"]');
   const still = await pose();
   await page.waitForTimeout(150);
   assert.deepEqual(await pose(), still);
