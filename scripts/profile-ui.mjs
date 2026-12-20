@@ -330,6 +330,16 @@ async function checkDashboardPreview(page) {
   assert.deepEqual(hovering.angles, [0, 0]);
   assert.notEqual(start.lift, hovering.lift);
   assert.equal((await page.locator(".dashboard-device").boundingBox()).height, 158);
+  assert.deepEqual(
+    await page.locator(".fz-tools button").evaluateAll((buttons) =>
+      buttons.map((b) => b.getAttribute("aria-label")),
+    ),
+    ["Pause motion", "Reset view", "Expand 3D device"],
+  );
+  await canvas.press("ArrowRight");
+  assert.ok((await pose()).angles[0] > 0);
+  await button("Reset view").click();
+  assert.deepEqual((await pose()).angles, [0, 0]);
 
   await page.emulateMedia({ reducedMotion: "reduce" });
   await button("Resume motion").waitFor();

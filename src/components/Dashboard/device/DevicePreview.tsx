@@ -181,17 +181,22 @@ export default function DevicePreview({ uid, detected, unavailable }: PreviewPro
     </div>
   );
   const playLabel = motion ? "Pause motion" : "Resume motion";
-  const playback = (
-    <button aria-label={playLabel} title={playLabel} onClick={() => setMotion(!motion)}>
-      {motion ? <Pause size={14} /> : <Play size={14} />}
-    </button>
+  const viewControls = (
+    <>
+      <button aria-label={playLabel} title={playLabel} onClick={() => setMotion(!motion)}>
+        {motion ? <Pause size={14} /> : <Play size={14} />}
+      </button>
+      <button onClick={reset} title="Reset view" aria-label="Reset view">
+        <RotateCcw size={15} />
+      </button>
+    </>
   );
 
   return (
     <div className="fz-preview">
       {!expanded && stage}
       <div className="fz-tools">
-        {!expanded && playback}
+        {!expanded && viewControls}
         <button
           onClick={() => setExpanded(true)}
           aria-label="Expand 3D device"
@@ -235,12 +240,7 @@ export default function DevicePreview({ uid, detected, unavailable }: PreviewPro
                   </button>
                 ))}
               </div>
-              <div className="fz-actions">
-                {playback}
-                <button onClick={reset} title="Reset view" aria-label="Reset view">
-                  <RotateCcw size={15} />
-                </button>
-              </div>
+              <div className="fz-actions">{viewControls}</div>
             </footer>
             <p>Drag or use arrow keys to rotate · Double-click for front view</p>
           </div>
